@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Security
+- **`read_clipboard` sensitive-pattern warning** — clipboard content is
+  scanned for credential-looking patterns (private key blocks; AWS, OpenAI /
+  Anthropic, GitHub, Slack, Google, and Hugging Face tokens; JWTs; and
+  `key=value`-style secrets). Matches prepend a warning to the tool result
+  and log the pattern names — never the content. Warn-only: the clipboard
+  text is still returned. The 10 KB truncation cap is unchanged.
+- **Docs catch-up for M2/M3** — the hardening guide's audit table now
+  reflects reality: delegated goals and `schedule_goal` objectives have
+  passed through inter-agent INPUT guardrails since 0.6.2 (implementation,
+  wiring, and adversarial tests were already shipped; only the doc rows were
+  stale).
+
+### Added
+- **Size-based run-log rotation** — new `retention.log_max_bytes` /
+  `retention.log_max_files` knobs rotate any run-log JSONL stream
+  (`tools.jsonl`, `goals.jsonl`, ...) to `<name>.1`, `<name>.2`, ... once it
+  reaches the byte cap, keeping the configured number of generations.
+  Default `0` keeps rotation off (no behavior change); applied when the
+  daemon constructs its log writer, so changes are restart-required.
+
 ## [0.6.2] — 2026-07-30
 
 ### Security

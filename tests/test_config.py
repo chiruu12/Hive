@@ -111,6 +111,29 @@ def test_classify_config_reload_unwired_keys_restart_required():
     assert status["daemon.max_retries"] == "restart_required"
 
 
+def test_retention_log_rotation_defaults():
+    cfg = HiveConfig()
+    assert cfg.retention.log_max_bytes == 0  # size-based rotation off by default
+    assert cfg.retention.log_max_files == 3
+
+
+def test_retention_log_rotation_validation():
+    from hive.config import RetentionConfig
+
+    with pytest.raises(ValidationError):
+        RetentionConfig(log_max_bytes=-1)
+    with pytest.raises(ValidationError):
+        RetentionConfig(log_max_files=0)
+
+
+def test_classify_log_rotation_keys_restart_required():
+    from hive.config import classify_config_reload
+
+    status = classify_config_reload({"retention.log_max_bytes", "retention.log_max_files"})
+    assert status["retention.log_max_bytes"] == "restart_required"
+    assert status["retention.log_max_files"] == "restart_required"
+
+
 def test_flatten_patch_keys_nested():
     from hive.config import flatten_patch_keys
 

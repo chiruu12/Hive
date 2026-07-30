@@ -61,6 +61,7 @@ they are not waiting on 0.7.0.
 | `server.api_key` | `""` | No REST auth until you set a key |
 | `server.cors_origins` | `[]` | No CORS headers unless configured |
 | `retention.enabled` | `false` | Opt-in retention janitor |
+| `retention.log_max_bytes` | `0` | Size-based run-log rotation off; set bytes to cap each JSONL stream |
 
 ### Shell Containment
 
@@ -149,6 +150,12 @@ they are not waiting on 0.7.0.
 - When `guardrails.enabled: true`, inbox content passes through INPUT
   guardrails before reaching the receiving agent's LLM context; blocked
   messages are replaced with `[Message blocked by guardrail]`.
+- Delegated goals (`delegate_task`) and scheduled goal objectives
+  (`schedule_goal`) pass through the same INPUT guardrails before persistence
+  when `guardrails.enabled: true`; schedule activation re-sanitizes the stored
+  objective before it becomes a goal (defense in depth). An always-on baseline
+  (NUL-byte strip, path-traversal marker removal, length cap) applies even
+  with guardrails disabled.
 
 ### Plugin Gating
 
@@ -190,6 +197,10 @@ they are not waiting on 0.7.0.
 - Opt-in retention janitor (`retention.enabled`) deletes terminal
   housekeeping rows older than `retention.days` and auto-denies pending
   approvals belonging to DEAD agents.
+- Run-log growth is bounded two ways: `retention.max_runs` caps how many run
+  directories are kept, and `retention.log_max_bytes` / `log_max_files`
+  rotate any run JSONL stream that reaches the byte cap to `<name>.1`,
+  `<name>.2`, ... (off by default; restart-required).
 
 ### PID Lockfile
 
@@ -273,9 +284,6 @@ Known gaps that are **not** shipped. Do not assume these protections exist.
     (covered by `tests/adversarial/test_ssrf_tls_integration.py`).
   - Unrestricted shell mode (`restrict=False`) still routes through
     `create_subprocess_shell`.
-- **Size-based log rotation knobs.** Run-log retention is covered by
-  `retention.max_runs`; byte-based rotation (`log_max_bytes` /
-  `log_max_files`) is unimplemented.
 
 ---
 
@@ -375,9 +383,9 @@ the pre-hardening attack surface. Current status of each finding:
 | HIGH | H2: Cross-agent prompt injection | Partially mitigated -- INPUT guardrails on inbox content when `guardrails.enabled: true`; daemon ACL rejects unknown/ambiguous targets |
 | HIGH | H3: Sub-agent privilege multiplication | Mitigated -- restricted toolkit allowlist by default; no grandchild fan-out |
 | HIGH | H4: Guardrails disabled by default | Open by design -- 0.7.0 decision; use `hive config --apply-secure` |
-| MEDIUM | M1: Clipboard credential exfiltration | Mitigated -- `MAX_CLIPBOARD_BYTES = 10_000` truncation on `read_clipboard` |
-| MEDIUM | M2: Goal injection via delegation | Open -- guardrails are not yet applied to delegated goals |
-| MEDIUM | M3: Scheduled persistent prompt injection | Open -- scheduled goals are not yet guardrail-validated |
+| MEDIUM | M1: Clipboard credential exfiltration | Mitigated -- `MAX_CLIPBOARD_BYTES = 10_000` truncation on `read_clipboard`, plus sensitive-pattern warning (keys/tokens/secrets; warns, never blocks) |
+| MEDIUM | M2: Goal injection via delegation | Mitigated -- delegated objectives pass INPUT guardrails before the peer queue write |
+| MEDIUM | M3: Scheduled persistent prompt injection | Mitigated -- `schedule_goal` objectives sanitized before persistence and re-sanitized at activation |
 | MEDIUM | M4: Orchestrator workspace escape | Mitigated -- `run_code_task` restricted to the agent workspace |
 
 Well-defended from the start: SQL injection (parameterized queries), osascript
@@ -412,6 +420,7 @@ lived in the former `hardening-spec.md`, removed in 0.6.3 as redundant.
 | -- | PID lockfile with start-token fingerprint | `src/hive/daemon/pidfile.py` |
 | -- | Operator truth: config truth views, restart-required matrix, doctor, secure template, budget parity, profile resolver | `src/hive/cli/main.py`, `src/hive/config.py`, `src/hive/agents/resolve.py` |
 | -- | Comms/A2A daemon ACL (registered-agent target resolution) | `src/hive/tools/comms/toolkit.py`, `src/hive/tools/a2a/toolkit.py` |
+| -- (0.6.3-d) | Hardening residuals: sensitive-pattern warning on `read_clipboard`; size-based run-log rotation (`retention.log_max_bytes` / `log_max_files`); audit table aligned with the M2/M3 guardrails already shipped in 0.6.2 | `src/hive/tools/clipboard/toolkit.py`, `src/hive/logging/writer.py`, `src/hive/config.py`, `src/hive/daemon/loop.py` |
 | -- | REST hardening: API-key auth, CORS, pagination, session TTL, `/healthz` 503 | `src/hive/server/` |
 | -- | File toolkit 10 MB read/write caps | `src/hive/tools/file/toolkit.py`, `src/hive/config.py` |
 
@@ -428,7 +437,7 @@ lived in the former `hardening-spec.md`, removed in 0.6.3 as redundant.
 | `tests/adversarial/test_approval_bypass.py` | Policy edge cases, config defaults, timeout behavior |
 | `tests/adversarial/test_resource_exhaustion.py` | Wake source cleanup, event log stress, FD leak detection |
 | `tests/adversarial/test_sub_agent_privileges.py` | Sub-agent toolkit allowlist, depth/child limits, orchestrator/plugin exclusion |
-| `tests/adversarial/test_inter_agent_guardrails.py` | Cross-agent injection filtering, comms/A2A ACL |
+| `tests/adversarial/test_inter_agent_guardrails.py` | Cross-agent injection filtering, comms/A2A ACL, delegation/schedule objective sanitize |
 | `tests/adversarial/test_orchestrator_workspace.py` | Orchestrator workspace containment |
 
 ### Running the Tests
@@ -485,7 +494,7 @@ LLM Output (untrusted)
     ├── set_alarm(description) ───────────► osascript [ESCAPED]
     │
     ├── copy_to_clipboard(text) ──────────► pbcopy/xclip
-    ├── read_clipboard() ─────────────────► pbpaste/xclip [10KB truncation limit]
+    ├── read_clipboard() ─────────────────► pbpaste/xclip [10KB truncation + sensitive-pattern warning]
     │
     └── schedule_goal(objective) ─────────► SQLite [PARAMETERIZED]
 ```

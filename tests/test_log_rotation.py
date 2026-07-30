@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from hive.logging.models import ToolLog
 from hive.logging.writer import LogWriter
 
 
@@ -66,3 +67,54 @@ class TestLogRotation:
         # Newest should survive
         assert names[-1] in remaining
         assert names[-2] in remaining
+
+
+class TestSizeBasedRotation:
+    def _writer(self, tmp_path: Path, **kwargs) -> LogWriter:
+        writer = LogWriter(tmp_path, **kwargs)
+        writer.start_run(heartbeat=10, profiles=[], agents=["a"], tools=[])
+        return writer
+
+    def _log_line(self, writer: LogWriter, output_size: int) -> None:
+        writer.log_tool(ToolLog(agent_id="a", tool_name="shell_exec", output="x" * output_size))
+
+    def _tools_file(self, tmp_path: Path, writer: LogWriter) -> Path:
+        return tmp_path / "runs" / writer.run_id / "agents" / "a" / "tools.jsonl"
+
+    def test_rotates_when_over_cap(self, tmp_path: Path):
+        writer = self._writer(tmp_path, max_file_bytes=600)
+        self._log_line(writer, 700)  # first record lands whole, over the cap
+        self._log_line(writer, 10)  # rotation triggers before this append
+        path = self._tools_file(tmp_path, writer)
+        rotated = path.with_name("tools.jsonl.1")
+        assert rotated.exists()
+        assert rotated.stat().st_size >= 600
+        assert 0 < path.stat().st_size < 600
+
+    def test_generations_capped(self, tmp_path: Path):
+        writer = self._writer(tmp_path, max_file_bytes=60, max_file_generations=2)
+        for _ in range(4):
+            self._log_line(writer, 100)  # every serialized record exceeds the cap
+        base = self._tools_file(tmp_path, writer)
+        assert base.with_name("tools.jsonl.1").exists()
+        assert base.with_name("tools.jsonl.2").exists()
+        assert not base.with_name("tools.jsonl.3").exists()
+
+    def test_disabled_by_default(self, tmp_path: Path):
+        writer = self._writer(tmp_path)  # max_file_bytes=0
+        self._log_line(writer, 5000)
+        base = self._tools_file(tmp_path, writer)
+        assert not base.with_name("tools.jsonl.1").exists()
+
+    def test_no_rotation_under_cap(self, tmp_path: Path):
+        writer = self._writer(tmp_path, max_file_bytes=10**9)
+        self._log_line(writer, 100)
+        base = self._tools_file(tmp_path, writer)
+        assert not base.with_name("tools.jsonl.1").exists()
+
+    def test_active_file_keeps_only_recent_lines(self, tmp_path: Path):
+        writer = self._writer(tmp_path, max_file_bytes=60)
+        self._log_line(writer, 100)
+        self._log_line(writer, 5)
+        base = self._tools_file(tmp_path, writer)
+        assert len(base.read_text().strip().splitlines()) == 1

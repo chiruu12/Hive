@@ -88,7 +88,8 @@ each change -- only a documented hot subset is applied on the next heartbeat via
 | `daemon.wake_poll_interval` | Yes | A2A / nudge / watch-file poll rate |
 | `daemon.tool_timeout` | Yes | Per-tool wall clock |
 | `daemon.max_steps_policy`, `pursuit_resume`, `pursuit_transcript_max_messages` | Yes | Pursuit behavior |
-| `retention.*` | Yes | Janitor schedule (when enabled) |
+| `retention.enabled`, `retention.days`, `retention.interval_cycles`, `retention.max_runs` | Yes | Janitor schedule (when enabled) |
+| `retention.log_max_bytes`, `retention.log_max_files` | **Restart** | `LogWriter` rotation caps fixed at daemon init |
 | `event_log_fsync` | Yes | Event log durability (`EventLog._fsync`) |
 | `daemon.preserve_active_goals_on_restart`, `daemon.preserve_active_goals_on_timeout` | **Restart** | Goal/transcript continuity on stop/start and timeout |
 | `daemon.max_retries` | **Restart** | Read at cycle init, not refreshed in `reload_config()` |

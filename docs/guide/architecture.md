@@ -230,6 +230,8 @@ All config lives in `.hive/config.yaml` and env vars.
 | `retention` | `days` | `int` | `30` | Only rows older than this are deleted |
 | `retention` | `interval_cycles` | `int` | `100` | Run the janitor every N heartbeats |
 | `retention` | `max_runs` | `int` | `50` | Keep at most this many run-log directories under `logs/`; oldest are deleted first (0 = unlimited) |
+| `retention` | `log_max_bytes` | `int` | `0` | Rotate a run-log JSONL stream once it reaches this size (0 = off; restart-required) |
+| `retention` | `log_max_files` | `int` | `3` | Rotated generations kept per log stream (`<name>.1`, `<name>.2`, ...) |
 | `server` | `api_key` | `str` | `""` | Require `X-Hive-Key` on REST data routes; empty = no auth (also `HIVE_API_KEY`) |
 | `server` | `cors_origins` | `list[str]` | `[]` | Allowed CORS origins; empty = no CORS middleware |
 | `server` | `session_ttl_hours` | `int` | `0` | Expire running sessions idle longer than this (via the janitor); 0 = never |

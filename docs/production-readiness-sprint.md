@@ -1,8 +1,8 @@
 # Production Readiness Sprint -- P0+P1 Items
 
 > **Status (2026-07-30):** All tracks below are **shipped** in the released
-> 0.6.2 package (CLI + REST), except the size-based log-rotation knobs noted
-> under [Still open](#still-open). This page is retained as the original
+> 0.6.2 package (CLI + REST); the size-based log-rotation knobs under Track 4
+> landed afterwards (0.6.3-d). This page is retained as the original
 > sprint brief; the checkmarks are the live inventory. For security posture
 > and migration guidance, see the canonical
 > [Hardening & Security Guide](hardening-guide.md).
@@ -49,14 +49,16 @@ needed for day-to-day operation.
 
 ---
 
-## Track 4: Log Rotation -- **Shipped (retention-based)**
+## Track 4: Log Rotation -- **Shipped**
 **Goal**: Prevent unbounded log growth.
 
 - Retention janitor covers run-log dirs via `retention.max_runs`
-- Size-based rotation knobs (`log_max_bytes` / `log_max_files`) remain
-  unimplemented -- see [Still open](#still-open)
+- Size-based rotation shipped (0.6.3-d): `retention.log_max_bytes` caps each
+  run-log JSONL stream and rotates it to `<name>.1`, `<name>.2`, ... keeping
+  `retention.log_max_files` generations. Default `0` = off; restart-required.
 
-**Files**: `src/hive/logging/writer.py`, `src/hive/config.py`
+**Files**: `src/hive/logging/writer.py`, `src/hive/config.py`,
+`src/hive/daemon/loop.py`
 
 ---
 
@@ -127,8 +129,6 @@ needed for day-to-day operation.
 
 ## Still open
 
-- Size-based log rotation knobs (Track 4) if still product-desired beyond
-  retention-based cleanup
 - Flipping global `guardrails.enabled` / `approval.enabled` defaults (deferred
   to the 0.7.0 product decision -- use `hive config --apply-secure` today)
 - Broader test expansion and open bugfixes (#44/#45/#46) tracked separately

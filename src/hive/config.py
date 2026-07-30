@@ -345,18 +345,40 @@ class RetentionConfig(BaseModel):
 
     ``max_runs`` limits how many run directories are kept. Oldest runs are
     deleted first.  ``0`` means unlimited.
+
+    ``log_max_bytes`` caps each run-log JSONL stream: when a file reaches the
+    cap it rotates to ``<name>.1``, ``<name>.2``, ... keeping
+    ``log_max_files`` generations.  ``0`` (default) disables size-based
+    rotation.  Like ``max_runs`` it applies regardless of ``enabled`` and is
+    read when the daemon constructs its log writer (restart-required).
     """
 
     enabled: bool = False
     days: int = 30
     interval_cycles: int = 100
     max_runs: int = 50
+    log_max_bytes: int = 0
+    log_max_files: int = 3
 
     @field_validator("days", "interval_cycles")
     @classmethod
     def _positive(cls, v: int) -> int:
         if v < 1:
             raise ValueError(f"retention values must be >= 1, got {v}")
+        return v
+
+    @field_validator("log_max_bytes")
+    @classmethod
+    def _log_max_bytes_non_negative(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"log_max_bytes must be >= 0 (0 disables), got {v}")
+        return v
+
+    @field_validator("log_max_files")
+    @classmethod
+    def _log_max_files_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"log_max_files must be >= 1, got {v}")
         return v
 
 

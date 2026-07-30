@@ -98,7 +98,11 @@ class HiveDaemon:
             world=world,
         )
 
-        self._log = LogWriter(resolve_logs_dir(hive_dir, logs_dir))
+        self._log = LogWriter(
+            resolve_logs_dir(hive_dir, logs_dir),
+            max_file_bytes=cfg.retention.log_max_bytes,
+            max_file_generations=cfg.retention.log_max_files,
+        )
         self._identity = IdentityManager(hive_dir)
         self._checkpoint = CheckpointManager(hive_dir)
         self._delegation = DelegationEngine(self._store)  # a2a_store added after init
