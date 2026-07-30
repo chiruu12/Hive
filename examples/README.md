@@ -53,6 +53,17 @@ hive agent run examples/06_cli_agent.yaml
 hive agent chat
 ```
 
+## Demos
+
+Built-in demos showcase the product end-to-end on mock providers -- no API keys needed:
+
+```bash
+hive demo              # list available demos
+hive demo coding-team  # architect + developer + reviewer ship a feature
+hive demo hitl         # shell commands pause for human approval
+hive demo mcp          # agent uses tools from a local MCP server
+```
+
 ## Progression
 
 - **Getting Started** (01, 15): Minimal agent, zero-config toolkits

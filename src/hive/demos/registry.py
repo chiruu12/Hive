@@ -78,6 +78,42 @@ def _discover() -> None:
     except ImportError:
         logger.debug("detective demo not available")
 
+    try:
+        from hive.demos.coding_team import run_coding_team_demo
+
+        _register(
+            "coding-team",
+            run_coding_team_demo,
+            "Architect, developer, and reviewer profiles ship a feature together "
+            "(mock providers, no API keys).",
+        )
+    except ImportError:
+        logger.debug("coding team demo not available")
+
+    try:
+        from hive.demos.hitl_demo import run_hitl_demo
+
+        _register(
+            "hitl",
+            run_hitl_demo,
+            "Human-in-the-loop approval: shell commands pause for an operator's "
+            "approve/deny (mock providers, no API keys).",
+        )
+    except ImportError:
+        logger.debug("hitl demo not available")
+
+    try:
+        from hive.demos.mcp_demo import run_mcp_demo
+
+        _register(
+            "mcp",
+            run_mcp_demo,
+            "Agent discovers and uses filesystem tools from a local MCP server "
+            "over stdio (mock provider, no API keys).",
+        )
+    except ImportError:
+        logger.debug("mcp demo not available")
+
 
 def _wrap_sync(fn: Callable[..., Any], name: str, **kwargs: Any) -> DemoResult:
     """Wrap a synchronous demo function into a DemoResult."""

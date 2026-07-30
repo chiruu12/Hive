@@ -55,6 +55,18 @@ hive agent run examples/06_cli_agent.yaml
 hive agent chat
 ```
 
+## Demos
+
+Built-in demos run on scripted mock providers -- no API keys or external services required. Run them with `hive demo <name>` (or plain `hive demo` to list everything).
+
+| Demo | Command | What it demonstrates |
+|------|---------|---------------------|
+| Coding team | `hive demo coding-team` | Architect, developer, and reviewer agents spawned from YAML profiles ship a rate limiter over a round-table exchange -- design, implement, review, approve |
+| HITL approval | `hive demo hitl` | An ops agent's `shell_exec` pauses for human approval -- the full pending → approved/denied → resumed lifecycle with a simulated operator |
+| MCP tools | `hive demo mcp` | An agent discovers and uses filesystem tools from a local MCP server over stdio -- write, read, and list files through the protocol |
+| Survival | `hive demo survival` | 3 agents, 30 cycles, economy on -- drama, not the OS |
+| Detective | `hive demo detective` | Multi-model murder mystery with 3 detective personalities |
+
 ## Progression
 
 - **Getting Started** (01, 15): Minimal agent, zero-config toolkits
