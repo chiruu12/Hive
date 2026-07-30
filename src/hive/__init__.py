@@ -1,6 +1,6 @@
 """Hive - Autonomous agent OS."""
 
-__version__ = "0.6.2"
+__version__ = "0.6.4"
 
 from hive.agents.existence import ExistenceLoop
 from hive.agents.goal_strategy import GeneratedGoal, GoalContext, GoalStrategy

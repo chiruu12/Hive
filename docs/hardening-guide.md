@@ -6,15 +6,15 @@ hardening spec (removed) and supersedes the point-in-time
 [security audit snapshot](security-audit-2026-07-22.md) for anything about
 current status.
 
-**Package version (current):** 0.6.2
-**Updated:** 2026-07-30
+**Package version (current):** 0.6.4
+**Updated:** 2026-07-31
 
 ---
 
 ## Table of Contents
 
 1. [Version Narrative](#version-narrative)
-2. [Current Security Posture (Shipped in 0.6.2)](#current-security-posture)
+2. [Current Security Posture](#current-security-posture)
 3. [Deferred Work](#deferred-work)
 4. [Migration Guide (0.6.x)](#migration-guide)
 5. [Audit Findings and Their Status](#audit-findings-and-their-status)
@@ -26,21 +26,28 @@ current status.
 
 ## Version Narrative
 
-- **0.6.2 -- shipped (2026-07-30).** The framework-hardening track is in the
-  released tree: shell jail, SSRF guards, sub-agent allowlist, comms/A2A ACL,
-  plugin gating, daemon durability, PID lockfile, and operator-truth surfaces
-  are all live defaults. Nothing in this release requires operator action
-  unless you relied on pre-hardening defaults (see
+- **0.6.2 -- shipped (2026-07-30).** The framework-hardening track landed:
+  shell jail, SSRF guards, sub-agent allowlist, comms/A2A ACL, plugin gating,
+  daemon durability, PID lockfile, and operator-truth surfaces as live
+  defaults. Nothing in that release required operator action unless you
+  relied on pre-hardening defaults (see
   [Migration Guide](#migration-guide)).
-- **0.6.3 -- next.** Docs consolidation (this guide), stabilization polish,
-  and bugfix tracks. No breaking changes planned.
+- **0.6.3 -- shipped.** Docs consolidation (this guide), plugin loader slice
+  C+ (fail-closed allowlist, sha256 pins, directory checks, doctor audit),
+  clipboard sensitive-pattern warning, and size-based run-log rotation. No
+  breaking changes. True plugin OS sandbox remains deferred (#42).
+- **0.6.4 -- current (2026-07-31).** Daemon cycle/heartbeat robustness,
+  operator CLI surfaces (init wizard, config explain, plugins, backup /
+  restore / migrate, clone), and operator/enhancement work on the same
+  branch. Hardened defaults from 0.6.2+ remain; guardrails/approval defaults
+  are still opt-in.
 - **0.7.0 -- planned breaking release.** Decision point for flipping
   `guardrails.enabled` / `approval.enabled` defaults and removing legacy
   compatibility shims. Until then, opt into production-tight collaboration
   safety with `hive config --apply-secure`.
 
-The hardening defaults below are **already in the released 0.6.2 package** --
-they are not waiting on 0.7.0.
+The hardening defaults below are **already in the current 0.6.4 package**
+(they have been since 0.6.2) -- they are not waiting on 0.7.0.
 
 ---
 
@@ -291,8 +298,8 @@ Known gaps that are **not** shipped. Do not assume these protections exist.
 
 ### For Users Upgrading from 0.6.x
 
-The released 0.6.2 package already ships the hardened defaults. If you relied
-on pre-hardening behavior, **opt in explicitly** to restore it.
+The current 0.6.4 package (and 0.6.2+) already ships the hardened defaults.
+If you relied on pre-hardening behavior, **opt in explicitly** to restore it.
 
 #### Shell Dev Commands
 
@@ -421,6 +428,7 @@ lived in the former `hardening-spec.md`, removed in 0.6.3 as redundant.
 | -- | Operator truth: config truth views, restart-required matrix, doctor, secure template, budget parity, profile resolver | `src/hive/cli/main.py`, `src/hive/config.py`, `src/hive/agents/resolve.py` |
 | -- | Comms/A2A daemon ACL (registered-agent target resolution) | `src/hive/tools/comms/toolkit.py`, `src/hive/tools/a2a/toolkit.py` |
 | -- (0.6.3-d) | Hardening residuals: sensitive-pattern warning on `read_clipboard`; size-based run-log rotation (`retention.log_max_bytes` / `log_max_files`); audit table aligned with the M2/M3 guardrails already shipped in 0.6.2 | `src/hive/tools/clipboard/toolkit.py`, `src/hive/logging/writer.py`, `src/hive/config.py`, `src/hive/daemon/loop.py` |
+| -- (0.6.4) | Daemon robustness: cycle ceremony integrity, heartbeat stop/wake cleanup, paused daemon skips life-event LLM spend, cycle isolation + architecture guard tests | `src/hive/daemon/agent_cycle_phases.py`, `src/hive/daemon/heartbeat.py`, `src/hive/daemon/economy_hooks.py` |
 | -- | REST hardening: API-key auth, CORS, pagination, session TTL, `/healthz` 503 | `src/hive/server/` |
 | -- | File toolkit 10 MB read/write caps | `src/hive/tools/file/toolkit.py`, `src/hive/config.py` |
 
