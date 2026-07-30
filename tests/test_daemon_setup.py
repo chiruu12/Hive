@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
-from hive.daemon.setup import ensure_hive_dirs, initialize_hive
+from hive.daemon.setup import ensure_hive_dirs, initialize_hive, initialize_hive_async
 
 
 class TestEnsureHiveDirs:
@@ -83,4 +84,17 @@ class TestInitializeHive:
         assert (tmp_path / ".hive" / "workspaces").is_dir()
         assert (tmp_path / ".hive" / "nudges").is_dir()
         assert (tmp_path / ".hive" / "config.yaml").exists()
+        assert (tmp_path / ".hive" / "hive.db").exists()
+
+    def test_sync_init_from_running_event_loop(self, tmp_path: Path):
+        """initialize_hive must not nest asyncio.run inside a running loop."""
+
+        async def _inside_loop() -> None:
+            initialize_hive(tmp_path)
+            assert (tmp_path / ".hive" / "hive.db").exists()
+
+        asyncio.run(_inside_loop())
+
+    async def test_async_init_path(self, tmp_path: Path):
+        await initialize_hive_async(tmp_path)
         assert (tmp_path / ".hive" / "hive.db").exists()

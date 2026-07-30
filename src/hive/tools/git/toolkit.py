@@ -70,16 +70,37 @@ class GitToolkit(Toolkit):
         """
         return self._run_git("log", "--oneline", f"-{count}")
 
+    def _resolve_in_workspace(self, path: str) -> Path | str:
+        """Resolve ``path`` under the workspace, or return an error string."""
+        try:
+            resolved = (self._workspace / path).resolve()
+            if not resolved.is_relative_to(self._workspace):
+                return f"Error: path '{path}' escapes workspace"
+            return resolved
+        except (ValueError, OSError):
+            return f"Error: path '{path}' escapes workspace"
+
     @tool()
     def git_add(self, path: str = ".") -> str:
         """Stage files for commit.
 
         Args:
-            path: File or directory to stage.
+            path: File or directory to stage (must stay inside the workspace).
         """
+        resolved = self._resolve_in_workspace(path)
+        if isinstance(resolved, str):
+            return resolved
+        # Prefer a workspace-relative pathspec so git never sees absolute
+        # escapes. ``.`` stays ``.`` (relative_to of the root itself).
+        try:
+            pathspec = (
+                "." if resolved == self._workspace else str(resolved.relative_to(self._workspace))
+            )
+        except ValueError:
+            return f"Error: path '{path}' escapes workspace"
         # `--` terminates option parsing so a path like "--renormalize" is
         # treated as a pathspec, not a git flag.
-        return self._run_git("add", "--", path)
+        return self._run_git("add", "--", pathspec)
 
     @tool()
     def git_commit(self, message: str) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,11 @@ from hive.runtime.types import Task
 if TYPE_CHECKING:
     from hive.agents.state import AgentState
     from hive.server.deps import ServerContext
+
+logger = logging.getLogger(__name__)
+
+# Client-facing SSE error payload -- never echo raw exception internals.
+_SSE_INTERNAL_ERROR = "An internal error occurred"
 
 
 async def stream_task(
@@ -45,10 +51,20 @@ async def stream_task(
     async def _run() -> None:
         try:
             result = await runtime_agent.run(Task(instruction=instruction, max_steps=max_steps))
-            payload = json.dumps({"status": result.status, "output": result.output})
+            # Mirror TaskResponse fields clients need for HITL: status, output,
+            # and approval_ids (empty unless status is waiting_approval).
+            payload = json.dumps(
+                {
+                    "status": result.status,
+                    "output": result.output,
+                    "approval_ids": list(result.approval_ids),
+                }
+            )
             queue.put_nowait("\x00" + payload)
-        except Exception as exc:  # surfaced as an SSE error event
-            queue.put_nowait("\x01" + str(exc))
+        except Exception:
+            # Log full detail server-side; SSE clients get a sanitized message.
+            logger.exception("stream_task failed for session %s", session_id)
+            queue.put_nowait("\x01" + _SSE_INTERNAL_ERROR)
         finally:
             queue.put_nowait(None)
 

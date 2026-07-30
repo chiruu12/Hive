@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from hive.agents.suffering import SufferingState
-from hive.checkpoint import CheckpointManager
+from hive.checkpoint import Checkpoint, CheckpointManager
 from hive.context import ExecutionContext
 from hive.memory.store import HiveStore
 
@@ -91,3 +93,36 @@ class TestWorldSnapshotFailure:
         assert restored is not None
         assert restored.world_snapshot == {}
         assert any("World snapshot failed" in r.message for r in caplog.records)
+
+
+class TestCheckpointOrdering:
+    def test_list_newest_by_created_at_not_lexicographic_id(
+        self, tmp_dir: Path, ctx: ExecutionContext
+    ) -> None:
+        """Resume must pick newest by created_at -- UUID hex IDs are not time-ordered."""
+        mgr = CheckpointManager(tmp_dir)
+        agent_dir = tmp_dir / "checkpoints" / "a1"
+        agent_dir.mkdir(parents=True)
+
+        older = Checkpoint(
+            checkpoint_id="cp-ffffffff",
+            agent_id="a1",
+            label="older",
+            created_at=datetime.now(UTC) - timedelta(hours=1),
+            suffering_snapshot=SufferingState(agent_id="a1").model_dump(),
+        )
+        newer = Checkpoint(
+            checkpoint_id="cp-00000000",
+            agent_id="a1",
+            label="newer",
+            created_at=datetime.now(UTC),
+            suffering_snapshot=SufferingState(agent_id="a1").model_dump(),
+        )
+        # Lexicographic reverse would put cp-ffffffff first; created_at must win.
+        (agent_dir / "cp-ffffffff.json").write_text(older.model_dump_json(indent=2))
+        time.sleep(0.01)
+        (agent_dir / "cp-00000000.json").write_text(newer.model_dump_json(indent=2))
+
+        cps = mgr.list_checkpoints("a1")
+        assert [c.label for c in cps] == ["newer", "older"]
+        assert cps[0].checkpoint_id == "cp-00000000"

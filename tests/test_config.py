@@ -162,6 +162,35 @@ def test_threshold_ordering_valid():
         threshold_crisis=0.8,
     )
     assert cfg.threshold_crisis == 0.8
+    assert cfg.threshold_dominant == 0.6
+
+
+def test_crisis_reset_after_must_be_positive():
+    with pytest.raises(ValidationError, match="crisis_reset_after"):
+        SufferingConfig(crisis_reset_after=0)
+
+
+def test_legacy_crisis_policy_keys_are_ignored():
+    cfg = SufferingConfig(
+        threshold_crisis_exit=0.9,
+        crisis_reset_cooldown=5,
+        crisis_reset_after=4,
+    )
+    assert cfg.crisis_reset_after == 4
+    assert "threshold_crisis_exit" not in SufferingConfig.model_fields
+    assert "crisis_reset_cooldown" not in SufferingConfig.model_fields
+
+
+def test_legacy_crisis_keys_in_yaml_still_load(tmp_dir):
+    config_path = tmp_dir / "config.yaml"
+    config_path.write_text(
+        "suffering:\n"
+        "  threshold_crisis_exit: 0.8\n"
+        "  crisis_reset_cooldown: 2\n"
+        "  crisis_reset_after: 5\n"
+    )
+    cfg = HiveConfig.load(tmp_dir)
+    assert cfg.suffering.crisis_reset_after == 5
 
 
 def test_threshold_constrained_lte_prominent_invalid():

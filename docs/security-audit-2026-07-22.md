@@ -3,9 +3,15 @@
 > **Superseded for implementation status:** see [hardening-guide.md](hardening-guide.md)
 > and the [stability track index](plans/stability-index.md). This audit snapshot
 > remains as a historical findings record (2026-07-22).
+>
+> **Defaults note:** findings below describe the audit-day surface. Current code
+> defaults `tools.shell_allow_dev_commands` and `plugins.enabled` to `False`.
+> `guardrails.enabled` / `approval.enabled` remain off by default; run
+> `hive config --apply-secure` for production. Package version is still 0.6.1;
+> 0.7.0 is the planned release cut for the breaking default narrative.
 
 **Date:** 2026-07-22
-**Version:** 0.6.1
+**Version:** 0.6.1 (audit-day snapshot)
 **Branch:** fix/framework-hardening
 **Auditor:** Adversarial testing suite + manual code review
 

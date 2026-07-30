@@ -49,22 +49,16 @@ def require_api_key(request: Request) -> None:
 
 
 async def resolve_agent_id(store: HiveStore, name_or_id: str) -> str:
-    """Resolve an agent name, full id, or id-prefix to a full agent_id.
+    """Resolve an agent by exact ``agent_id`` or exact unique ``name``.
 
     Mirrors ``Hive._resolve_agent`` but async (no thread-pool hop in the request
-    path). Raises ``AgentNotFoundError`` (mapped to 404 by the error handlers).
+    path). Raises ``AgentNotFoundError`` / ``AmbiguousAgentError`` (mapped by
+    the error handlers).
     """
+    from hive.agents.resolve import resolve_agent_id as _resolve
+
     agents: list[AgentState] = await store.list_agents()
-    for a in agents:
-        if a.agent_id == name_or_id:
-            return a.agent_id
-    for a in agents:
-        if a.name == name_or_id:
-            return a.agent_id
-    for a in agents:
-        if a.agent_id.startswith(name_or_id):
-            return a.agent_id
-    raise AgentNotFoundError(f"Agent not found: {name_or_id}")
+    return _resolve(agents, name_or_id)
 
 
 class SessionService:
@@ -83,14 +77,16 @@ class SessionService:
     ) -> str:
         """Return a session_id for this request, creating one if needed.
 
-        Order: explicit ``session_id`` (tenant-checked) -> ``(user_id, session_key)``
-        -> a fresh anonymous session scoped to ``user_id``.
+        Order: explicit ``session_id`` (tenant-checked) ->
+        ``(user_id, session_key, agent_id)`` -> a fresh anonymous session scoped
+        to ``user_id``.
         """
         if session_id is not None:
             existing = await self._store.get_session(session_id)
             if (
                 existing is None
                 or (existing.get("user_id") or DEFAULT_USER) != user_id
+                or existing.get("agent_id") != agent_id
                 or existing.get("status") == "expired"
             ):
                 raise AgentNotFoundError(f"Session not found: {session_id}")
@@ -98,7 +94,7 @@ class SessionService:
             return session_id
 
         if session_key is not None:
-            found = await self._store.resolve_session(user_id, session_key)
+            found = await self._store.resolve_session(user_id, session_key, agent_id)
             if found is not None and found.get("status") != "expired":
                 await self._store.touch_session(found["session_id"])
                 return str(found["session_id"])

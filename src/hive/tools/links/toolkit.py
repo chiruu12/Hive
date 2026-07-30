@@ -118,12 +118,14 @@ class LinkToolkit(Toolkit):
             raise RuntimeError("LinkToolkit is not bound to an agent yet.")
 
         result = await fetch_url_safe(url, timeout=REQUEST_TIMEOUT)
+        # Fail closed on SSRF / CGNAT / private / redirect blocks -- never
+        # persist URL metadata (parity with NamedLinkStore.save).
+        if result.blocked:
+            return result.error or "Blocked."
 
         title = ""
         summary = ""
         if not result.ok:
-            if result.error and result.error.startswith("Blocked:"):
-                return result.error
             summary = "(could not fetch)"
         elif "html" in result.content_type:
             soup = BeautifulSoup(result.text, "html.parser")

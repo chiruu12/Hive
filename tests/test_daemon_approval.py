@@ -161,3 +161,20 @@ async def test_resume_preserves_parked_agent(hive_dir: Path) -> None:
         assert agent is not None and agent.status == AgentStatus.WAITING  # not reset to IDLE
         assert await store.get_active_goal(agent_id) is not None  # goal not abandoned
         assert len(await store.get_pending_approvals(agent_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_park_gate_repairs_idle_with_pending(hive_dir: Path) -> None:
+    """Pending approvals park even when status was forced IDLE (cancel/timeout race)."""
+    with patch("hive.daemon.loop.create_runtime_provider", side_effect=_mock_provider):
+        daemon, store, agent_id = await _make_ready_daemon(hive_dir)
+        assert await _cycle(daemon, store, agent_id) == "waiting_approval"
+        pending = await store.get_pending_approvals(agent_id)
+        assert len(pending) == 1
+
+        # Simulate a stomped status while the approval row remains.
+        await store.update_agent_status(agent_id, AgentStatus.IDLE)
+        assert await _cycle(daemon, store, agent_id) == "waiting_approval"
+        agent = await store.get_agent(agent_id)
+        assert agent is not None and agent.status == AgentStatus.WAITING
+        assert len(await store.get_pending_approvals(agent_id)) == 1

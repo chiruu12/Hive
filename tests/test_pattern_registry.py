@@ -93,11 +93,11 @@ class TestRunnerIntegration:
         pattern = create_pattern("round_table")
         assert pattern is not None
 
-    def test_create_pattern_fallback(self):
+    def test_create_pattern_unknown_raises(self):
         from hive.interactions.runner import create_pattern
 
-        pattern = create_pattern("nonexistent")
-        assert pattern is not None
+        with pytest.raises(KeyError, match="Unknown interaction pattern"):
+            create_pattern("nonexistent")
 
     def test_create_memory_uses_registry(self):
         from hive.interactions.runner import create_memory
@@ -105,8 +105,8 @@ class TestRunnerIntegration:
         mem = create_memory("full")
         assert mem is not None
 
-    def test_create_memory_fallback(self):
+    def test_create_memory_unknown_raises(self):
         from hive.interactions.runner import create_memory
 
-        mem = create_memory("nonexistent")
-        assert mem is not None
+        with pytest.raises(KeyError, match="Unknown memory strategy"):
+            create_memory("nonexistent")

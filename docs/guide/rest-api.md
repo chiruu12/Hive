@@ -109,8 +109,8 @@ Interactive docs are auto-generated at `/docs` (Swagger) and `/redoc`.
 | `POST` | `/budget/reset` | Reset spent budget counters (503 without daemon) |
 | `POST` | `/daemon/pause` | Daemon-wide freeze (`ManualPauseGuard`; 503 without daemon) |
 | `POST` | `/daemon/resume` | Clear daemon-wide freeze (503 without daemon) |
-| `GET` | `/config` | Current config (secrets redacted) |
-| `PATCH` | `/config` | Merge fields into `.hive/config.yaml`; returns `reload` map |
+| `GET` | `/config` | Persisted/effective/live config truth (secrets redacted) |
+| `PATCH` | `/config` | Merge config; returns truth views plus reload policy/status |
 | `GET` | `/runs`, `/runs/{id}` | Structured run logs |
 | `GET` | `/runs/{run_id}/trace` | Span tree derived from run logs (run -> agent -> goal -> decision/tool) |
 | `GET` | `/approvals` | Global pending-approval queue |
@@ -129,12 +129,18 @@ curl localhost:8000/status
 ## Operations endpoints
 
 **Config.** `GET /config` returns `persisted` (YAML on disk), `effective` (disk +
-env overrides), optional `live` (in-process cache when the daemon is running),
-and `restart_required_fields` documenting keys that need `hive restart`. Secret
-values (`server.api_key`) are replaced by `***` in every view. `PATCH /config`
+`.env`/environment overrides), and `live` (this API process's in-memory
+snapshot). `live_source` is `api_server` in stateless mode or `embedded_daemon`
+with `--with-daemon`; a stateless API server cannot report a separate
+standalone daemon's memory. `pending_restart_fields` lists effective/live
+differences that use restart-only policy. `profiles` reports effective/live
+profile paths and sources plus the package-shipped secure template path.
+
+`restart_required_fields` documents the static policy matrix. Secret values
+(`server.api_key`) are replaced by `***` in every config view. `PATCH /config`
 deep-merges the request body into `.hive/config.yaml` -- the result is validated
 against the config schema before writing, so an invalid patch returns `400` and
-leaves the file untouched. The response shape is:
+leaves the file untouched. The response includes the same truth views:
 
 ```json
 {
@@ -142,12 +148,25 @@ leaves the file untouched. The response shape is:
   "reload": {
     "daemon.heartbeat": "applied",
     "guardrails.enabled": "restart_required"
-  }
+  },
+  "reload_summary": {
+    "daemon_running": true,
+    "hot_reload_fields": ["daemon.heartbeat"],
+    "restart_required_fields": ["guardrails.enabled"],
+    "restart_required": true,
+    "message": "Hot-reload fields active now: daemon.heartbeat. Restart required for: guardrails.enabled."
+  },
+  "pending_restart_fields": ["guardrails.enabled"],
+  "live_source": "embedded_daemon"
 }
 ```
 
-Each key in `reload` is either `applied` (hot-reloaded on the in-process daemon
-when `hive serve --with-daemon`) or `restart_required`. See
+Each key in `reload` is either `applied` (the field belongs to the hot-reload
+policy) or `restart_required`. `reload_summary` says whether a daemon is
+actually running and whether restart is currently required. Embedded-daemon
+hot fields are applied immediately; a separate standalone daemon reads them on
+its next heartbeat. With no daemon, persisted values apply on the next start
+and `restart_required` is false. See
 [Daemon Mode -- Config hot-reload vs restart](daemon-mode.md#config-hot-reload-vs-restart)
 for the full matrix.
 
@@ -187,6 +206,8 @@ restarts until `POST /agents/{id}/resume` sets them back to `idle`.
     world) with guardrails injected on comms; the daemon heartbeat uses the full
     `ToolkitFactory` (file, shell, web, sub_agents, orchestrator, etc.). See
     [System overview](system-overview.md).
+    Request body: non-empty `instruction`; `max_steps` defaults to 25 and must
+    be in `1..500` (422 otherwise).
 
 **Nudges.** `POST /agents/{id}/nudge` stores operator text for the target agent
 (up to 4k characters). The daemon sanitizes pending nudges at **read** time
@@ -205,7 +226,8 @@ agent's schedule returns an error and leaves the row unchanged.
 
 `POST /agents/{id}/tasks/stream` returns Server-Sent Events: `token` events carry
 text deltas as the model generates, then a terminal `done` event carries the final
-`{status, output}` (or an `error` event).
+`{status, output, approval_ids}` (or an `error` event). `approval_ids` mirrors the
+sync `TaskResponse` field and is non-empty when status is `waiting_approval`.
 
 ```bash
 curl -N -X POST localhost:8000/agents/coder/tasks/stream \
@@ -223,7 +245,7 @@ non-incremental progress indicator.
 Requests carry a tenant via the `X-Hive-User` header (default `default`). A session
 groups task runs, transcripts, and token accounting under one `session_id`, isolated
 per user -- one tenant cannot read another's sessions. Task requests resolve a
-session by explicit `session_id`, then `(user, session_key)`, then create a fresh one.
+session by explicit `session_id`, then `(user, session_key, agent_id)`, then create a fresh one.
 
 ```bash
 curl -X POST localhost:8000/sessions -H 'X-Hive-User: alice' \

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -92,8 +93,10 @@ class IntentRouter:
         response = await self._model.generate(messages, max_tokens=128)
         raw = response.content.strip().lower()
 
+        # Word-boundary match -- substring checks false-positive ("note" in "denote").
         for name in self._intents:
-            if name.lower() in raw:
+            pattern = rf"(?<!\w){re.escape(name.lower())}(?!\w)"
+            if re.search(pattern, raw):
                 return IntentResult(intent=name, confidence=0.5, raw_text=text)
 
         return IntentResult(intent=self._fallback, confidence=0.0, raw_text=text)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING
 
@@ -79,8 +80,8 @@ class EconomyHooks:
                         reservation,
                         result.cost_usd or 0.0,
                         result.input_tokens + result.output_tokens,
+                        persist_to=self._d.budget_persist_path(),
                     )
-                    self._d.persist_budget()
                     if self._d._budget_exceeded or self._d._budget.is_exceeded():
                         return
                     raw = result.message.content.strip() if result.message.content else ""
@@ -95,6 +96,11 @@ class EconomyHooks:
                             event.name,
                         )
                         choice_id = event.choices[0].id
+                except asyncio.CancelledError:
+                    # CancelledError subclasses BaseException -- bare Exception
+                    # would leak the reservation until the next restart.
+                    await self._d._budget.release(reservation)
+                    raise
                 except Exception as e:
                     await self._d._budget.release(reservation)
                     logger.warning(

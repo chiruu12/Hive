@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] — 2026-07-30
+
 ### Security
 - **Agent shell commands no longer see your API keys** — `shell_exec` now
   scrubs credential-looking environment variables (`*_API_KEY`, `*_TOKEN`,
@@ -12,6 +14,12 @@
   true` if your agents legitimately need those variables.
 
 ### Added
+- **Crisis hysteresis (no cooldown)** — agents enter crisis when suffering load reaches
+  `threshold_crisis` and stay latched until load drops below `threshold_dominant`,
+  preventing rapid oscillation from repeatedly force-resetting stressor history.
+  After `crisis_reset_after` consecutive latched crisis cycles, suffering still
+  force-resets; there is no post-reset cooldown. Legacy `threshold_crisis_exit` and
+  `crisis_reset_cooldown` config keys are ignored for backward compatibility.
 - **Opt-in API-key auth for the REST server** — set `server.api_key` (or
   `HIVE_API_KEY`) and every route except `/healthz` and the static UI/docs
   shells requires a matching `X-Hive-Key` header (constant-time comparison).

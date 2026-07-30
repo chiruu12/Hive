@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import os
 import re
 from collections import Counter
 from datetime import UTC, datetime
@@ -12,42 +14,91 @@ from uuid import uuid4
 
 from hive.memory.semantic import MemoryRecord
 
+logger = logging.getLogger(__name__)
+
+# How many times _save will reload+retry when the JSONL changes underfoot
+# (another process appended) before committing a final rewrite.
+_SAVE_RACE_RETRIES = 3
+
+
+def validate_agent_id(agent_id: str) -> None:
+    """Reject path-traversal agent IDs (fail closed), matching notepad."""
+    if not agent_id or "/" in agent_id or "\\" in agent_id or ".." in agent_id:
+        raise ValueError(f"Invalid agent ID: {agent_id!r}")
+
 
 class TFIDFBackend:
     """Default memory backend using JSONL file storage and TF-IDF search."""
 
     def __init__(self, storage_dir: Path, agent_id: str):
+        validate_agent_id(agent_id)
         self._agent_id = agent_id
         self._dir = storage_dir / "memory" / agent_id
         self._dir.mkdir(parents=True, exist_ok=True)
         self._path = self._dir / "memories.jsonl"
         self._records: dict[str, MemoryRecord] = {}
+        # Unreadable mid-file lines kept so a later _save cannot erase them.
+        # Torn (unterminated) final lines are skipped, not preserved -- they are
+        # expected from a concurrent appender mid-write.
+        self._passthrough_lines: list[str] = []
         self._load()
-        # (mtime, size) of the JSONL as last loaded. Used to detect out-of-band
+        # (mtime_ns, size) of the JSONL as last loaded. Used to detect out-of-band
         # writes from other processes and reload the index without a restart.
+        # mtime_ns (not float mtime) avoids coarse-second collisions when size
+        # is unchanged after an in-place rewrite of equal length.
         self._stat = self._current_stat()
 
-    def _current_stat(self) -> tuple[float, int] | None:
+    def _current_stat(self) -> tuple[int, int] | None:
         try:
             st = self._path.stat()
         except OSError:
             return None
-        return (st.st_mtime, st.st_size)
+        return (st.st_mtime_ns, st.st_size)
 
-    def _load(self) -> None:
-        if not self._path.exists():
+    def _ingest_text(self, text: str, *, allow_torn_final: bool = True) -> None:
+        """Parse JSONL ``text`` into ``_records`` / ``_passthrough_lines``.
+
+        A complete append always ends in ``\\n``; if the file doesn't, the final
+        line is a torn/half-written record we tolerate when ``allow_torn_final``.
+        Mid-file failures are real corruption -- preserve the raw line so
+        ``_save`` cannot destroy it.
+        """
+        if not text:
             return
-        for line in self._path.read_text().splitlines():
-            line = line.strip()
+        ends_clean = text.endswith("\n")
+        # Split ONLY on "\n" -- str.splitlines() also breaks on \r, \v, \f, NEL
+        # and Unicode line separators, which are legal inside JSON strings.
+        lines = text.split("\n")
+        if ends_clean and lines and lines[-1] == "":
+            lines = lines[:-1]
+        for idx, raw in enumerate(lines):
+            line = raw.strip()
             if not line:
                 continue
             try:
                 rec = MemoryRecord.model_validate_json(line)
             except Exception:
-                # Tolerate a partial/half-written last line from a concurrent
-                # appender; it will parse on the next reload once fully flushed.
+                if allow_torn_final and idx == len(lines) - 1 and not ends_clean:
+                    # Tolerate a partial/half-written last line from a concurrent
+                    # appender; it will parse on the next reload once fully flushed.
+                    continue
+                # Mid-file soft parse error: keep the raw line for rewrite safety.
+                if line not in self._passthrough_lines:
+                    self._passthrough_lines.append(line)
+                    logger.warning(
+                        "Preserving unreadable memory line for agent %s (index %d)",
+                        self._agent_id,
+                        idx,
+                    )
                 continue
             self._records[rec.memory_id] = rec
+
+    def _load(self) -> None:
+        self._records = {}
+        self._passthrough_lines = []
+        if not self._path.exists():
+            return
+        self._ingest_text(self._path.read_text())
 
     def _reload_if_changed(self) -> None:
         """Reload the index if the JSONL changed on disk (another process appended).
@@ -59,16 +110,85 @@ class TFIDFBackend:
         current = self._current_stat()
         if current == self._stat:
             return
-        self._records = {}
         self._load()
         self._stat = current
 
-    def _save(self) -> None:
-        lines = [r.model_dump_json() for r in self._records.values()]
-        tmp = self._path.with_suffix(".tmp")
-        tmp.write_text("\n".join(lines) + "\n" if lines else "")
-        tmp.rename(self._path)
+    def _merge_appended_from_disk(self) -> None:
+        """Merge newly appended lines without discarding in-memory mutations.
+
+        Used by ``_save`` retries so a concurrent ``_append`` is kept, while a
+        local delete/update that is not yet on disk is not undone by a full reload.
+        """
+        current = self._current_stat()
+        if current == self._stat:
+            return
+        if current is None or self._stat is None or not self._path.exists():
+            # No prior offset to merge from; additive full-file ingest of unknown ids.
+            self._ingest_text(self._path.read_text() if self._path.exists() else "")
+            self._stat = self._current_stat()
+            return
+        prev_size = self._stat[1]
+        cur_size = current[1]
+        if cur_size < prev_size:
+            # Truncated/rewritten under us -- peer rewrite is source of truth.
+            # Clear stale in-memory state before ingest so corrupt passthrough
+            # (and deleted ids) from the prior file are not rewritten atop the
+            # peer's content.
+            self._records = {}
+            self._passthrough_lines = []
+            self._ingest_text(self._path.read_text())
+            self._stat = self._current_stat()
+            return
+        if cur_size == prev_size:
+            # Equal-size rewrite (mtime_ns changed): peer replaced content in
+            # place. Reload like the shrink path -- a no-op would keep stale
+            # in-memory state and clobber the peer on the subsequent replace.
+            self._records = {}
+            self._passthrough_lines = []
+            self._ingest_text(self._path.read_text())
+            self._stat = self._current_stat()
+            return
+        with open(self._path, "rb") as f:
+            f.seek(prev_size)
+            suffix = f.read().decode()
+        self._ingest_text(suffix)
         self._stat = self._current_stat()
+
+    def _serialize(self) -> str:
+        lines = [r.model_dump_json() for r in self._records.values()]
+        lines.extend(self._passthrough_lines)
+        return "\n".join(lines) + "\n" if lines else ""
+
+    def _save(self) -> None:
+        """Atomically rewrite memories.jsonl from the in-memory index.
+
+        Staging uses a unique temp file (never a fixed ``memories.tmp``) so
+        concurrent writers cannot clobber each other's staged content. If the
+        on-disk JSONL grows between stage and replace (an ``_append`` race),
+        merge the new suffix and retry -- without a full reload that would undo
+        local deletes/updates.
+        """
+        tmp: Path | None = None
+        try:
+            for attempt in range(_SAVE_RACE_RETRIES + 1):
+                if attempt > 0:
+                    self._merge_appended_from_disk()
+                expected = self._stat
+                content = self._serialize()
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
+                # Unique per attempt -- never the shared name memories.tmp.
+                tmp = self._dir / f".memories.{uuid4().hex}.tmp"
+                tmp.write_text(content)
+                if self._current_stat() != expected and attempt < _SAVE_RACE_RETRIES:
+                    continue
+                os.replace(tmp, self._path)
+                tmp = None
+                self._stat = self._current_stat()
+                return
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     def _append(self, rec: MemoryRecord) -> None:
         with open(self._path, "a") as f:

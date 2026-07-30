@@ -80,6 +80,22 @@ async def main() -> None:
 
     print(f"Total messages: {len(result_pairs.messages)}")
 
+    # Freeform: agents choose whisper vs broadcast (not a round_table alias).
+    # Prefer JSON: {"to": "participant_id or all", "message": "..."}.
+    print("\n=== Freeform (address / whisper) ===\n")
+    config_free = ExchangeConfig(
+        pattern="freeform",
+        num_rounds=1,
+        topic="Share one private concern and one public takeaway.",
+    )
+    result_free = await ExchangeRunner(config_free).run([philosopher, engineer])
+    for msg in result_free.messages:
+        vis = ",".join(msg.visible_to)
+        print(
+            f"[Round {msg.round}] {msg.sender_name} -> {msg.recipient_id} "
+            f"(visible: {vis}): {msg.content}\n"
+        )
+
 
 if __name__ == "__main__":
     asyncio.run(main())

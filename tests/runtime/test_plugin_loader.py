@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -144,7 +145,12 @@ class SecondToolkit(Toolkit):
         found = loader.discover()
         assert len(found) == 0
 
-    def test_allowlist_filters_by_stem(self, plugin_dir: Path) -> None:
+    @pytest.mark.parametrize("allowlist_entry", ["first", "first.py"])
+    def test_allowlist_filters_by_exact_stem_or_name(
+        self,
+        plugin_dir: Path,
+        allowlist_entry: str,
+    ) -> None:
         for name, cls in (("first", "FirstToolkit"), ("second", "SecondToolkit")):
             _write_plugin(
                 plugin_dir / f"{name}.py",
@@ -157,7 +163,7 @@ class {cls}(Toolkit):
         return "x"
 """,
             )
-        loader = PluginLoader([plugin_dir], allowlist=["first"])
+        loader = PluginLoader([plugin_dir], allowlist=[allowlist_entry])
         found = loader.discover()
         assert [t.__name__ for t in found] == ["FirstToolkit"]
 
@@ -220,6 +226,132 @@ class BetaToolkit(Toolkit):
         assert len(found) == 2
         names = {t.__name__ for t in found}
         assert names == {"AlphaToolkit", "BetaToolkit"}
+
+
+class TestPluginValidation:
+    _PLUGIN = """
+from hive.tools import Toolkit, tool
+
+class {class_name}(Toolkit):
+    @tool()
+    def origin(self) -> str:
+        return {origin!r}
+"""
+
+    @pytest.mark.parametrize(
+        "allowlist",
+        [
+            ["SafeToolkit", "../unsafe"],
+            ["SafeToolkit", "SafeToolkit.py"],
+        ],
+    )
+    def test_invalid_allowlist_fails_closed(
+        self,
+        plugin_dir: Path,
+        allowlist: list[str],
+    ) -> None:
+        _write_plugin(
+            plugin_dir / "SafeToolkit.py",
+            self._PLUGIN.format(class_name="SafeToolkit", origin="safe"),
+        )
+
+        loader = PluginLoader([plugin_dir], allowlist=allowlist)
+
+        assert loader.discover() == []
+        assert loader.loaded_count == 0
+        assert loader.validate()
+
+    def test_canonical_directory_alias_is_loaded_once(self, plugin_dir: Path) -> None:
+        _write_plugin(
+            plugin_dir / "once.py",
+            self._PLUGIN.format(class_name="OnceToolkit", origin="once"),
+        )
+        directory_alias = plugin_dir / ".." / plugin_dir.name
+
+        loader = PluginLoader([directory_alias, plugin_dir])
+
+        assert [toolkit.__name__ for toolkit in loader.discover()] == ["OnceToolkit"]
+        assert loader.loaded_count == 1
+
+    def test_duplicate_module_names_are_rejected(
+        self,
+        plugin_dir: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        second_dir = plugin_dir.parent / "second-plugins"
+        second_dir.mkdir()
+        _write_plugin(
+            plugin_dir / "duplicate.py",
+            self._PLUGIN.format(class_name="FirstToolkit", origin="first"),
+        )
+        _write_plugin(
+            second_dir / "duplicate.py",
+            self._PLUGIN.format(class_name="SecondToolkit", origin="second"),
+        )
+
+        loader = PluginLoader([plugin_dir, second_dir])
+
+        assert loader.discover() == []
+        assert "duplicate plugin module name 'duplicate'" in caplog.text
+
+    def test_duplicate_toolkit_name_rejects_later_module(
+        self,
+        plugin_dir: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        for filename, origin in (("a.py", "first"), ("b.py", "second")):
+            _write_plugin(
+                plugin_dir / filename,
+                self._PLUGIN.format(class_name="SharedToolkit", origin=origin),
+            )
+
+        loader = PluginLoader([plugin_dir])
+        found = loader.discover()
+
+        assert [toolkit.__name__ for toolkit in found] == ["SharedToolkit"]
+        assert "duplicate Toolkit class name(s): SharedToolkit" in caplog.text
+
+    def test_symlink_plugin_is_rejected_without_execution(
+        self,
+        plugin_dir: Path,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        marker = tmp_path / "executed"
+        outside_plugin = _write_plugin(
+            tmp_path / "outside.py",
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n",
+        )
+        try:
+            (plugin_dir / "linked.py").symlink_to(outside_plugin)
+        except (NotImplementedError, OSError):
+            pytest.skip("symbolic links are not available on this platform")
+
+        loader = PluginLoader([plugin_dir])
+
+        assert loader.discover() == []
+        assert not marker.exists()
+        assert "plugin file must not be a symbolic link" in caplog.text
+
+    @pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits required")
+    def test_group_writable_plugin_is_rejected_without_execution(
+        self,
+        plugin_dir: Path,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        marker = tmp_path / "executed"
+        plugin = _write_plugin(
+            plugin_dir / "writable.py",
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n",
+        )
+        plugin.chmod(0o664)
+
+        loader = PluginLoader([plugin_dir])
+
+        assert loader.discover() == []
+        assert not marker.exists()
+        assert "must not be group/world-writable" in caplog.text
 
 
 class TestPluginConfigWiring:

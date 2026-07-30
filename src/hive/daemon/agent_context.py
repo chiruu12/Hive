@@ -45,12 +45,28 @@ class AgentContextCache:
         return self._d._memories[agent_id]
 
     def get_persona(self, agent_id: str, profile: AgentProfile) -> Persona | None:
-        if agent_id not in self._d._personas:
-            if getattr(profile, "persona_config", None) is not None:
-                self._d._personas[agent_id] = Persona.from_profile(profile)
-            else:
-                return None
-        return self._d._personas.get(agent_id)
+        """Return a cached Persona, rebuilding when the profile YAML stamp changes.
+
+        ``load_profile`` already refreshes on ``(mtime_ns, size)``; without a
+        matching stamp check here the Persona would stay stale forever after the
+        first cycle even when values/fears/purpose in the YAML are edited.
+        """
+        cached_profile = self._d._profile_cache.get(profile.name)
+        stamp = cached_profile[0] if cached_profile is not None else None
+
+        cached = self._d._personas.get(agent_id)
+        if cached is not None and self._d._persona_stamps.get(agent_id) == stamp:
+            return cached
+
+        if getattr(profile, "persona_config", None) is None:
+            self._d._personas.pop(agent_id, None)
+            self._d._persona_stamps.pop(agent_id, None)
+            return None
+
+        persona = Persona.from_profile(profile)
+        self._d._personas[agent_id] = persona
+        self._d._persona_stamps[agent_id] = stamp
+        return persona
 
     def get_provider(self, agent: AgentState) -> BaseProvider:
         """Return a cached provider for the agent, rebuilding only if its model changed."""
@@ -70,9 +86,7 @@ class AgentContextCache:
         The cache key is (mtime_ns, size) rather than mtime alone: coarse mtime
         granularity on some filesystems can miss a same-second edit.
         """
-        from hive.agents.profile import resolve_profiles_dir
-
-        profiles_dir = resolve_profiles_dir(self._d._hive_dir)
+        profiles_dir = self._d._profiles_dir
         path = profiles_dir / f"{name}.yaml"
         try:
             st = path.stat()
@@ -92,13 +106,25 @@ class AgentContextCache:
         return profile
 
     async def get_peer_summaries(self, exclude_id: str) -> list[str]:
+        from hive.runtime.guardrails import sanitize_inter_agent_content
+
         agents = await self._d._store.list_agents()
         summaries = []
         for a in agents:
             if a.agent_id == exclude_id or not a.is_alive():
                 continue
             goal = await self._d._store.get_active_goal(a.agent_id)
-            goal_text = goal["objective"][:60] if goal else "idle"
+            if goal:
+                # Sanitize before prompt assembly (objectives may carry
+                # inter-agent injection from delegation / peer writes).
+                goal_text = sanitize_inter_agent_content(
+                    goal["objective"],
+                    self._d._guardrails,
+                    max_length=60,
+                    agent_id=a.agent_id,
+                )
+            else:
+                goal_text = "idle"
             summaries.append(f"{a.name}: {goal_text}")
         return summaries
 

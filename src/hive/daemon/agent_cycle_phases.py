@@ -23,7 +23,11 @@ from hive.memory.events import EventType
 from hive.memory.pursuit_transcript import PursuitTranscriptStore
 from hive.memory.recall import recall_snippets
 from hive.runtime import Agent, DaemonAgentAdapter
-from hive.runtime.guardrails import sanitize_inter_agent_content, sanitize_operator_nudge
+from hive.runtime.guardrails import (
+    sanitize_generated_goal,
+    sanitize_inter_agent_content,
+    sanitize_operator_nudge,
+)
 from hive.runtime.memory import PersistentMemory
 
 logger = logging.getLogger(__name__)
@@ -60,14 +64,7 @@ async def run_inner(runner: AgentCycleRunner, agent: AgentState, suffering: Any)
         prev_stressors = {s.type for s in suffering.active}
         suffering.escalate_all()
         result = "idle"
-
-        if suffering.in_crisis:
-            runner._d._crisis_counts[aid] = runner._d._crisis_counts.get(aid, 0) + 1
-            if runner._d._crisis_counts[aid] >= get_config().suffering.crisis_reset_after:
-                suffering.force_reset("3+ consecutive crisis cycles")
-                runner._d._crisis_counts[aid] = 0
-        else:
-            runner._d._crisis_counts[aid] = 0
+        suffering.advance_crisis_cycle()
     finally:
         await runner._exit_phase(CyclePhase.SUFFERING_ESCALATION, aid)
 
@@ -248,6 +245,7 @@ async def phase_goal_pursuit(
         await runner._d._store.update_agent_status(agent.agent_id, AgentStatus.IDLE)
         await runner._exit_phase(CyclePhase.GOAL_PURSUIT, aid)
         return "guarded"
+    outcome = None
     try:
         daemon_cfg = get_config().daemon
         transcript_store: PursuitTranscriptStore | None = None
@@ -271,9 +269,14 @@ async def phase_goal_pursuit(
     except asyncio.CancelledError:
         cost_usd = runtime_agent._total_cost
         tokens = runtime_agent._total_tokens
-        if cost_usd == 0.0 and tokens == 0 and not reservation.noop:
-            cost_usd, tokens = reservation.usd, reservation.tokens
-        await runner._commit_budget(reservation, cost_usd, tokens)
+        hitl_parked = outcome is not None and outcome.waiting_approval
+        if hitl_parked:
+            await runner._d._store.update_agent_status(agent.agent_id, AgentStatus.WAITING)
+        if hitl_parked or cost_usd > 0.0 or tokens > 0:
+            await runner._commit_budget(reservation, cost_usd, tokens)
+        else:
+            await runner._d._budget.release(reservation)
+            await runner._d._store.update_agent_status(agent.agent_id, AgentStatus.IDLE)
         raise
     except Exception:
         await runner._d._budget.release(reservation)
@@ -472,15 +475,15 @@ async def phase_goal_generation(
             )
         await runner._commit_budget(reservation, generated.cost_usd, generated.tokens)
     except asyncio.CancelledError:
-        cancel_usd = reservation.usd if not reservation.noop else 0.0
-        cancel_tokens = reservation.tokens if not reservation.noop else 0
-        await runner._commit_budget(reservation, cancel_usd, cancel_tokens)
+        await runner._d._budget.release(reservation)
         raise
     except Exception:
         await runner._d._budget.release(reservation)
         raise
 
     goal = generated.objective
+    if goal:
+        goal = sanitize_generated_goal(goal, runner._d._guardrails)
     if runner._d._budget_exceeded or runner._d._budget.is_exceeded():
         await runner._exit_phase(CyclePhase.GOAL_GENERATION, aid)
         return "guarded"

@@ -148,6 +148,14 @@ class TestSSRFGuard:
         for ip in ("http://10.0.0.5/", "http://192.168.1.1/", "http://172.16.0.1/"):
             assert "Blocked" in (validate_url(ip)[0] or ""), ip
 
+    def test_blocks_cgnat_shared_address_space(self):
+        for url in (
+            "http://100.64.0.1/",
+            "http://100.127.255.255/",
+            "http://[::ffff:100.64.0.1]/",
+        ):
+            assert "Blocked" in (validate_url(url)[0] or ""), url
+
     def test_allows_public_ip_literal(self):
         # 8.8.8.8 is a global address -- getaddrinfo on a literal needs no DNS.
         err, ip = validate_url("https://8.8.8.8/")

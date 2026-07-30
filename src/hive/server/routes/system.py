@@ -204,17 +204,32 @@ def _redact_secrets(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def _live_config_view(ctx: ServerContext) -> tuple[Any, str]:
+    """Return this API process's live snapshot and its operator-visible scope."""
+    if ctx.daemon is not None:
+        return ctx.daemon.live_config, "embedded_daemon"
+    return ctx.config.model_copy(deep=True), "api_server"
+
+
 @router.get("/config")
 async def get_config(ctx: ServerContext = Depends(get_context)) -> dict[str, Any]:
     """Return persisted, effective, and live config (secrets redacted)."""
     from hive.config import config_truth_views
 
-    views = config_truth_views(ctx.hive_dir)
+    live_config, live_source = _live_config_view(ctx)
+    views = config_truth_views(
+        ctx.hive_dir,
+        live_config=live_config,
+        live_source=live_source,
+    )
     return {
         "persisted": _redact_secrets(views["persisted"]),
         "effective": _redact_secrets(views["effective"]),
         "live": _redact_secrets(views["live"]) if views["live"] is not None else None,
+        "live_source": views["live_source"],
         "restart_required_fields": views["restart_required_fields"],
+        "pending_restart_fields": views["pending_restart_fields"],
+        "profiles": views["profiles"],
     }
 
 
@@ -228,16 +243,53 @@ async def patch_config(
     key as ``applied`` (hot-reloaded when the daemon is in-process) or
     ``restart_required``.
     """
-    from hive.config import apply_config_patch
+    from hive.config import (
+        apply_config_patch,
+        config_reload_summary,
+        config_truth_views,
+        is_daemon_running,
+    )
+
+    hot_applied = False
+
+    def _reload_embedded_daemon() -> None:
+        nonlocal hot_applied
+        assert ctx.daemon is not None
+        ctx.daemon.reload_config()
+        ctx.config = ctx.daemon.live_config
+        hot_applied = True
 
     try:
         data, reload_status = apply_config_patch(
             ctx.hive_dir,
             body,
-            hot_reload=ctx.daemon.reload_config if ctx.daemon is not None else None,
+            hot_reload=_reload_embedded_daemon if ctx.daemon is not None else None,
         )
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid config: {e}") from e
 
+    daemon_running = ctx.daemon is not None or is_daemon_running(ctx.hive_dir)
+    reload_summary = config_reload_summary(
+        reload_status,
+        daemon_running=daemon_running,
+        hot_applied=hot_applied,
+    )
+    live_config, live_source = _live_config_view(ctx)
+    views = config_truth_views(
+        ctx.hive_dir,
+        live_config=live_config,
+        live_source=live_source,
+    )
     redacted = _redact_secrets(data)
-    return {"config": redacted, "reload": reload_status}
+    return {
+        "config": redacted,
+        "reload": reload_status,
+        "reload_summary": reload_summary,
+        "persisted": _redact_secrets(views["persisted"]),
+        "effective": _redact_secrets(views["effective"]),
+        "live": _redact_secrets(views["live"]) if views["live"] is not None else None,
+        "live_source": views["live_source"],
+        "restart_required_fields": views["restart_required_fields"],
+        "pending_restart_fields": views["pending_restart_fields"],
+        "profiles": views["profiles"],
+    }

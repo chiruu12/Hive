@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.6.2] -- 2026-07-30
+
 ### Fixed
 - **Streaming endpoint honored guardrails**: when guardrails are enabled, the SSE
   task stream no longer forwards raw token deltas (which bypassed OUTPUT-stage PII
@@ -20,6 +22,12 @@
   redaction marker isn't glued onto the next word).
 
 ### Added
+- **Crisis hysteresis (no cooldown)** — agents enter crisis when suffering load reaches
+  `threshold_crisis` and stay latched until load drops below `threshold_dominant`,
+  preventing rapid oscillation from repeatedly force-resetting stressor history.
+  After `crisis_reset_after` consecutive latched crisis cycles, suffering still
+  force-resets; there is no post-reset cooldown. Legacy `threshold_crisis_exit` and
+  `crisis_reset_cooldown` config keys are ignored for backward compatibility.
 - **REST API server (`hive serve`)**: a FastAPI control plane behind the optional
   `[api]` extra, exposing agents over HTTP -- spawn/list/get/kill, nudge, run-a-task,
   SSE token streaming, goals, status, health, run logs, sessions, and approvals.

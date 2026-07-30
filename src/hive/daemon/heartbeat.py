@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import suppress
 from typing import TYPE_CHECKING
 
-from hive.agents.state import AgentStatus
+from hive.agents.state import AgentState, AgentStatus
 from hive.config import get_config
 from hive.daemon.agent_context import AgentContextCache
 from hive.daemon.agent_cycle import AgentCycleRunner
@@ -70,23 +71,32 @@ class HeartbeatLoop:
             # Run agent cycles concurrently with bounded concurrency. Each cycle
             # is isolated (its own timeout + error handling), so one slow or
             # failing agent never blocks or breaks the others this heartbeat.
-            results = await asyncio.gather(
-                *(self._d._run_agent_cycle_guarded(agent, cycle_timeout, sem) for agent in alive)
-            )
+            # Race stop against gather: CLI SIGINT only calls stop() (no task
+            # cancel), so without this race a stuck pursuit at cycle_timeout=0
+            # blocks exit until SIGKILL and skips shutdown checkpoints.
+            results = await self._gather_cycles(alive, cycle_timeout, sem)
+            if results is None:
+                break
             goals_completed += sum(1 for r in results if r == "completed")
             goals_abandoned += sum(1 for r in results if r == "abandoned")
 
-            killed = await self._d._sub_agents.auto_kill_expired()
-            for kid in killed:
-                logger.info("Auto-killed expired sub-agent: %s", kid)
+            try:
+                killed = await self._d._sub_agents.auto_kill_expired()
+                for kid in killed:
+                    logger.info("Auto-killed expired sub-agent: %s", kid)
 
-            for agent in alive:
-                if agent.spawned_by:
-                    await self._d._store.increment_cycles(agent.agent_id)
+                for agent in alive:
+                    if agent.spawned_by:
+                        await self._d._store.increment_cycles(agent.agent_id)
+            except Exception:
+                logger.exception("Post-cycle agent housekeeping failed")
 
             if self._d._economy_enabled:
-                self._economy.process_payday(alive)
-                await self._economy.process_life_events(alive)
+                try:
+                    self._economy.process_payday(alive)
+                    await self._economy.process_life_events(alive)
+                except Exception:
+                    logger.exception("Economy hooks failed; continuing heartbeat")
 
             retention = get_config().retention
             if retention.enabled and self._d._cycle_count % retention.interval_cycles == 0:
@@ -102,23 +112,25 @@ class HeartbeatLoop:
                     logger.warning("Retention cleanup failed; will retry", exc_info=True)
 
             if self._d._cycle_count % 5 == 0 and alive:
-                agent_ids = [a.agent_id for a in alive]
-                report = await self._d._swarm.run_cycle(agent_ids)
-                logger.info(
-                    "Swarm learning cycle %d: success=%.0f%% patterns=%d recs=%d",
-                    report.cycle_id,
-                    report.swarm_success_rate * 100,
-                    report.pattern_count,
-                    len(report.recommendations),
-                )
-                # Act on recommendations via the swarm policy
-                for rec in report.recommendations:
-                    try:
-                        await self._d._swarm_policy.handle_recommendation(
-                            rec, self._d._specialization, agent_ids
-                        )
-                    except Exception:
-                        logger.exception("Swarm policy failed for rec %s", rec.rec_id)
+                try:
+                    agent_ids = [a.agent_id for a in alive]
+                    report = await self._d._swarm.run_cycle(agent_ids)
+                    logger.info(
+                        "Swarm learning cycle %d: success=%.0f%% patterns=%d recs=%d",
+                        report.cycle_id,
+                        report.swarm_success_rate * 100,
+                        report.pattern_count,
+                        len(report.recommendations),
+                    )
+                    for rec in report.recommendations:
+                        try:
+                            await self._d._swarm_policy.handle_recommendation(
+                                rec, self._d._specialization, agent_ids
+                            )
+                        except Exception:
+                            logger.exception("Swarm policy failed for rec %s", rec.rec_id)
+                except Exception:
+                    logger.exception("Swarm learning cycle failed; continuing heartbeat")
 
             self._d._log.log_cycle(
                 CycleLog(
@@ -153,13 +165,64 @@ class HeartbeatLoop:
                     )
                     for t in pending:
                         t.cancel()
-                        try:
+                        with suppress(asyncio.CancelledError):
                             await t
-                        except asyncio.CancelledError:
-                            pass
                 except TimeoutError:
                     pass
             else:
                 wake_reason = await composite.wait()
                 if wake_reason != "timeout":
                     logger.info("Daemon woken by: %s", wake_reason)
+
+    async def _gather_cycles(
+        self,
+        alive: list[AgentState],
+        cycle_timeout: int,
+        sem: asyncio.Semaphore,
+    ) -> list[str | None] | None:
+        """Run one heartbeat's agent cycles, or return None if stop cancelled them."""
+        if not alive:
+            return []
+
+        async def _run_all() -> list[str | None]:
+            return list(
+                await asyncio.gather(
+                    *(
+                        self._d._run_agent_cycle_guarded(agent, cycle_timeout, sem)
+                        for agent in alive
+                    )
+                )
+            )
+
+        if self._d._stop_event is None:
+            return await _run_all()
+
+        gather_task = asyncio.create_task(_run_all())
+        stop_task = asyncio.create_task(self._d._stop_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {gather_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if gather_task in done:
+                stop_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_task
+                return gather_task.result()
+
+            # stop() won the race — cancel in-flight cycles so start()'s finally
+            # can write shutdown checkpoints instead of hanging until SIGKILL.
+            logger.info("Stop requested; cancelling %d in-flight agent cycle(s)", len(alive))
+            gather_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await gather_task
+            return None
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await stop_task
+            if not gather_task.done():
+                gather_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await gather_task

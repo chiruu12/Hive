@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _dotenv_cache: dict[str, str | None] = {}
 
@@ -51,7 +51,7 @@ class SufferingConfig(BaseModel):
     threshold_crisis: float = 0.90
     max_stressors: int = 5
     initial_severity: float = 0.20
-    crisis_reset_after: int = 3
+    crisis_reset_after: int = Field(default=3, ge=1)
     escalation_rates: dict[str, float] = Field(
         default_factory=lambda: {
             "futility": 0.025,
@@ -62,6 +62,17 @@ class SufferingConfig(BaseModel):
             "existential_threat": 0.070,
         }
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_crisis_fields(cls, data: Any) -> Any:
+        """Drop removed crisis-policy keys so older configs still load."""
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        values.pop("threshold_crisis_exit", None)
+        values.pop("crisis_reset_cooldown", None)
+        return values
 
     @field_validator("threshold_constrained")
     @classmethod
@@ -585,18 +596,100 @@ def restart_required_field_paths() -> list[str]:
     return sorted(restart)
 
 
-def config_truth_views(hive_dir: Path) -> dict[str, Any]:
-    """Return persisted, effective, and live config snapshots for operators."""
+def _flatten_leaves(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested config values to dot-path leaves for difference checks."""
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            out.update(_flatten_leaves(value, path))
+        else:
+            out[path] = value
+    return out
+
+
+def config_reload_summary(
+    reload_status: dict[str, ReloadStatus],
+    *,
+    daemon_running: bool,
+    hot_applied: bool = False,
+) -> dict[str, Any]:
+    """Summarize reload status for CLI/API operators."""
+    restart = any(status == "restart_required" for status in reload_status.values())
+    applied = any(status == "applied" for status in reload_status.values())
+    restart_required = restart and daemon_running and not hot_applied
+    if restart_required:
+        message = "Restart required: restart the daemon for restart-only changes to take effect."
+    elif restart:
+        message = "Restart-only changes were written; they will apply on next start."
+    elif applied:
+        message = "Changes were hot-applied."
+    else:
+        message = "No daemon reload action required."
+    return {
+        "daemon_running": daemon_running,
+        "applied": applied,
+        "restart_required": restart_required,
+        "message": message,
+    }
+
+
+def is_daemon_running(hive_dir: Path) -> bool:
+    """Return True when the daemon PID lockfile identifies a live Hive daemon."""
+    from hive.daemon.pidfile import matches_daemon_pid, read_daemon_pid
+
+    record = read_daemon_pid(hive_dir / "daemon.pid")
+    return record is not None and matches_daemon_pid(record)
+
+
+def config_truth_views(
+    hive_dir: Path,
+    *,
+    live_config: Any | None = None,
+    live_source: str | None = None,
+) -> dict[str, Any]:
+    """Return persisted, effective, live, restart, and profile truth for operators."""
+    from hive.agents.profile import profile_directory_info
+
     persisted = load_persisted_config(hive_dir)
-    effective = HiveConfig.load(hive_dir).model_dump(mode="json")
-    live: dict[str, Any] | None = None
-    if _config is not None:
-        live = _config.model_dump(mode="json")
+    effective_cfg = HiveConfig.load(hive_dir)
+    effective = effective_cfg.model_dump(mode="json")
+
+    if live_config is None:
+        live_obj = _config
+        source = "process" if _config is not None else None
+    else:
+        live_obj = live_config
+        source = live_source
+    live = live_obj.model_dump(mode="json") if live_obj is not None else None
+
+    effective_flat = _flatten_leaves(effective)
+    live_flat = _flatten_leaves(live) if isinstance(live, dict) else {}
+    changed = {path for path, value in effective_flat.items() if live_flat.get(path) != value}
+    restart_paths = restart_required_field_paths()
+    pending = sorted(
+        path
+        for path in changed
+        if any(path == prefix or path.startswith(f"{prefix}.") for prefix in restart_paths)
+    )
+
+    live_info = None
+    if live_obj is not None:
+        info = profile_directory_info(hive_dir, config=live_obj)
+        live_info = {"path": str(info.path), "source": info.source}
+    effective_info = profile_directory_info(hive_dir, config=effective_cfg)
+
     return {
         "persisted": persisted,
         "effective": effective,
         "live": live,
-        "restart_required_fields": restart_required_field_paths(),
+        "live_source": source,
+        "restart_required_fields": restart_paths,
+        "pending_restart_fields": pending,
+        "profiles": {
+            "effective": {"path": str(effective_info.path), "source": effective_info.source},
+            "live": live_info,
+        },
     }
 
 
@@ -620,7 +713,18 @@ def apply_config_patch(
         return base
 
     _deep_merge(data, patch)
-    HiveConfig(**data)
+    validated = HiveConfig(**data)
+    if validated.model_dump(exclude_unset=True) != data:
+        unknown = sorted(
+            _flatten_leaves(data).keys()
+            - _flatten_leaves(validated.model_dump(exclude_unset=True)).keys()
+        )
+        detail = (
+            f"unknown config key(s): {', '.join(unknown)}"
+            if unknown
+            else "config data changed by coercion"
+        )
+        raise ValueError(detail)
     with open(config_path, "w") as f:
         yaml.dump(data, f, default_flow_style=False)
 

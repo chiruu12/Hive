@@ -116,6 +116,143 @@ class TestHeartbeatInterruptible:
         await asyncio.wait_for(task, timeout=5)
         assert not daemon._running
 
+    @pytest.mark.asyncio
+    async def test_stop_cancels_in_flight_cycles(self, hive_dir: Path) -> None:
+        """stop() must cancel gather of cycles (not only wake sleep) so exit is not
+        blocked by a stuck pursuit when cycle_timeout=0, and shutdown still
+        checkpoints."""
+        from hive.config import get_config
+
+        cfg = get_config()
+        cfg.daemon.cycle_timeout = 0
+        set_config(cfg)
+        cfg.save(hive_dir)
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store, "stuck")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        entered_cycle = asyncio.Event()
+
+        async def hang_cycle(agent_state: AgentState) -> str:
+            entered_cycle.set()
+            await asyncio.Event().wait()  # block forever until cancelled
+            return "idle"
+
+        daemon._run_agent_cycle = hang_cycle  # type: ignore[assignment]
+
+        task = asyncio.create_task(daemon.start())
+        await asyncio.wait_for(entered_cycle.wait(), timeout=10)
+
+        daemon.stop()
+        await asyncio.wait_for(task, timeout=5)
+        assert not daemon._running
+
+        cps = CheckpointManager(hive_dir).list_checkpoints(agent.agent_id)
+        assert cps and cps[0].label == "daemon_shutdown"
+
+
+class TestShutdownCheckpointIsolation:
+    @pytest.mark.asyncio
+    async def test_one_agent_checkpoint_failure_does_not_skip_siblings(
+        self, hive_dir: Path
+    ) -> None:
+        """A failing checkpoint for one agent must not prevent sibling checkpoints."""
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        bad = await _seed_agent(store, "bad")
+        good = await _seed_agent(store, "good")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        daemon._store = store
+        daemon._running = False
+
+        real_save = daemon._checkpoint.save
+
+        def flaky_save(agent_id: str, *args: object, **kwargs: object) -> str:
+            if agent_id == bad.agent_id:
+                raise RuntimeError("disk full")
+            return real_save(agent_id, *args, **kwargs)  # type: ignore[arg-type]
+
+        daemon._checkpoint.save = flaky_save  # type: ignore[assignment]
+
+        await daemon._shutdown()
+
+        cps_good = CheckpointManager(hive_dir).list_checkpoints(good.agent_id)
+        cps_bad = CheckpointManager(hive_dir).list_checkpoints(bad.agent_id)
+        assert cps_good and cps_good[0].label == "daemon_shutdown"
+        assert not cps_bad
+
+
+class TestHeartbeatPostCycleResilience:
+    @pytest.mark.asyncio
+    async def test_heartbeat_survives_post_cycle_failures(self, hive_dir: Path) -> None:
+        """auto_kill / payday / swarm failures must not abort the heartbeat or stop()."""
+        cfg = HiveConfig()
+        cfg.economy.enabled = True
+        set_config(cfg)
+        cfg.save(hive_dir)
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        await _seed_agent(store, "worker")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        assert daemon._economy_enabled is True
+
+        cycles_seen: list[int] = []
+
+        async def boom_auto_kill() -> list[str]:
+            raise RuntimeError("auto_kill_expired failed")
+
+        def boom_payday(agents: list[AgentState]) -> None:
+            raise RuntimeError("process_payday failed")
+
+        async def boom_life_events(agents: list[AgentState]) -> None:
+            return None
+
+        async def boom_swarm(agent_ids: list[str]) -> object:
+            raise RuntimeError("swarm run_cycle failed")
+
+        async def fake_cycle(agent: AgentState) -> str:
+            cycles_seen.append(daemon._cycle_count)
+            return "idle"
+
+        daemon._run_agent_cycle = fake_cycle  # type: ignore[assignment]
+        daemon._sub_agents.auto_kill_expired = boom_auto_kill  # type: ignore[assignment]
+        daemon._economy_hooks.process_payday = boom_payday  # type: ignore[assignment]
+        daemon._economy_hooks.process_life_events = boom_life_events  # type: ignore[assignment]
+        daemon._swarm.run_cycle = boom_swarm  # type: ignore[assignment]
+
+        # First heartbeat becomes cycle 5 so the swarm path runs every cycle here.
+        daemon._cycle_count = 4
+        await daemon.start(max_cycles=2)
+        assert cycles_seen == [5, 6]
+
+        # stop() must still interrupt a sleeping heartbeat after the same failures.
+        daemon2 = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs2")
+
+        async def idle_cycle(agent: AgentState) -> str:
+            return "idle"
+
+        daemon2._run_agent_cycle = idle_cycle  # type: ignore[assignment]
+        daemon2._sub_agents.auto_kill_expired = boom_auto_kill  # type: ignore[assignment]
+        daemon2._economy_hooks.process_payday = boom_payday  # type: ignore[assignment]
+        daemon2._economy_hooks.process_life_events = boom_life_events  # type: ignore[assignment]
+        daemon2._swarm.run_cycle = boom_swarm  # type: ignore[assignment]
+        daemon2._cycle_count = 4
+
+        task = asyncio.create_task(daemon2.start())
+        for _ in range(200):
+            if daemon2._cycle_count >= 5:
+                break
+            await asyncio.sleep(0.01)
+        assert daemon2._cycle_count >= 5
+        daemon2.stop()
+        await asyncio.wait_for(task, timeout=5)
+        assert not daemon2._running
+
 
 class TestCycleErrorIsolation:
     @pytest.mark.asyncio

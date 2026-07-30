@@ -318,16 +318,18 @@ class TestFreeformPattern:
         assert "Just plain text" in msg.content
 
     @pytest.mark.asyncio
-    async def test_fallback_on_invalid_json(self):
+    async def test_malformed_json_fails_closed(self):
+        """Brace-looking payloads that fail to parse must not broadcast whispers."""
         pattern = FreeformPattern()
-        agents = [_slot("alice")]
+        agents = [_slot("alice"), _slot("bob")]
         factory = _mock_provider_factory({"test-model": ['{"to": "bob", "message": invalid json}']})
 
         result = await pattern.run_round(agents, 0, [], _context_builder, factory)
-        assert result.messages[0].recipient == "all"
+        assert result.messages == []
 
     @pytest.mark.asyncio
-    async def test_fallback_on_unknown_recipient(self):
+    async def test_unknown_recipient_fails_closed(self):
+        """Unknown JSON ``to`` is dropped -- must not broadcast."""
         pattern = FreeformPattern()
         agents = [_slot("alice"), _slot("bob")]
         factory = _mock_provider_factory(
@@ -335,7 +337,8 @@ class TestFreeformPattern:
         )
 
         result = await pattern.run_round(agents, 0, [], _context_builder, factory)
-        assert result.messages[0].recipient == "all"
+        assert all(m.content != "hello" for m in result.messages)
+        assert not any(m.recipient == "all" and "hello" in m.content for m in result.messages)
 
     @pytest.mark.asyncio
     async def test_strips_markdown_code_fences(self):
@@ -364,7 +367,7 @@ class TestFreeformPattern:
         assert "after think" in result.messages[0].content
 
     @pytest.mark.asyncio
-    async def test_invalid_agent_id_defaults_to_all(self):
+    async def test_invalid_agent_id_dropped(self):
         pattern = FreeformPattern()
         agents = [_slot("alice"), _slot("bob")]
         factory = _mock_provider_factory(
@@ -372,7 +375,18 @@ class TestFreeformPattern:
         )
 
         result = await pattern.run_round(agents, 0, [], _context_builder, factory)
-        assert result.messages[0].recipient == "all"
+        assert all(m.content != "wrong id" for m in result.messages)
+
+    @pytest.mark.asyncio
+    async def test_whisper_by_name_label(self):
+        pattern = FreeformPattern()
+        agents = [_slot("alice"), _slot("bob", name="Bob")]
+        factory = _mock_provider_factory({"test-model": ['{"to": "Bob", "message": "by name"}']})
+
+        result = await pattern.run_round(agents, 0, [], _context_builder, factory)
+        msg = next(m for m in result.messages if m.sender == "alice")
+        assert msg.recipient == "bob"
+        assert msg.visible_to == ["alice", "bob"]
 
     def test_get_visible_messages(self):
         pattern = FreeformPattern()

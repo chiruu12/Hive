@@ -67,6 +67,27 @@ class TestAlarmToolkit:
         assert "not found" in result
 
     @pytest.mark.asyncio
+    async def test_cancel_alarm_wrong_agent_idor(self, store):
+        """Agent B must not cancel Agent A's pending alarm (IDOR)."""
+        await store.save_alarm(
+            "alarm-owned",
+            "agent-a",
+            "Secret alarm",
+            "2099-01-01T00:00:00+00:00",
+        )
+        tk_b = AlarmToolkit(store)
+        tk_b.bind("agent-b")
+        result = await tk_b.cancel_alarm("alarm-owned")
+        assert "not found" in result or "not owned" in result
+
+        pending = await store.list_pending_alarms("agent-a")
+        assert len(pending) == 1
+        assert pending[0]["alarm_id"] == "alarm-owned"
+
+        assert await store.cancel_alarm("alarm-owned", "agent-b") is False
+        assert await store.cancel_alarm("alarm-owned", "agent-a") is True
+
+    @pytest.mark.asyncio
     async def test_due_alarms(self, store):
         await store.save_alarm(
             "alarm-past",

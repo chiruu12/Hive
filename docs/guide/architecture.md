@@ -47,10 +47,10 @@ src/hive/
 │   ├── a2a_patterns.py # A2APattern ABC + 5 built-in patterns
 │   ├── registry.py   # PatternRegistry, InteractionPatternRegistry
 │   ├── base.py       # Participant protocol, InteractionPattern ABC
-│   ├── exchange.py   # ExchangeRunner -- lightweight orchestrator
-│   ├── runner.py     # ScenarioRunner -- end-to-end scenario execution
+│   ├── exchange.py   # ExchangeRunner -- Participant orchestrator (SDK path)
+│   ├── runner.py     # ScenarioRunner -- AgentSlot eval / scoring path
 │   ├── presets.py    # Pre-built ExchangeConfig factories
-│   └── patterns/     # round_table, pairs, freeform
+│   └── patterns/     # round_table, pairs, freeform (shared freeform address parser)
 ├── memory/           # Persistence layer
 │   ├── store.py      # HiveStore -- SQLite via aiosqlite
 │   ├── events.py     # EventLog -- JSONL append-only event stream
@@ -223,7 +223,7 @@ All config lives in `.hive/config.yaml` and env vars.
 | `tools` | `shell_allow_dev_commands` | `bool` | `false` | Allow python/git/curl etc. in the restricted shell (opt-in; these can escape the workspace jail) |
 | `tools` | `file_max_read_bytes` | `int` | `10000000` | Refuse file reads larger than this |
 | `tools` | `file_max_write_bytes` | `int` | `10000000` | Refuse file writes larger than this |
-| `tools` | `sub_agent_toolkits` | `list[str] \| null` | `null` | Toolkit allowlist for spawned sub-agents; `null` uses the secure built-in default (excludes shell, git, delegation, schedule, orchestrator, plugins, world). Parent agents always get the full set. |
+| `tools` | `sub_agent_toolkits` | `list[str] \| null` | `null` | Toolkit allowlist for spawned sub-agents; `null` uses the secure built-in default (excludes shell, git, delegation, schedule, orchestrator, plugins, world, and `sub_agents` so children cannot spawn further). Parent agents always get the full set. |
 | `plugins` | `enabled` | `bool` | `false` | Load plugin toolkits from `.hive/plugins/` (off by default; agents can write plugin files that hot-load with full process privileges) |
 | `plugins` | `allowlist` | `list[str]` | `[]` | Only load these plugin filenames/stems; empty = all |
 | `retention` | `enabled` | `bool` | `false` | Periodically delete terminal rows (resolved approvals, fired alarms, delivered nudges, finished sessions/delegations) and deny dead agents' pending approvals |

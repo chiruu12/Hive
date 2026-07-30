@@ -8,12 +8,16 @@ guardrails are injected on every assembly path.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from hive.memory.semantic import SemanticMemory
 from hive.runtime.guardrails import GuardrailPipeline
 from hive.tools.base import Toolkit
 from hive.tools.comms import CommsToolkit
 from hive.tools.memory import MemoryToolkit
+
+if TYPE_CHECKING:
+    from hive.memory.protocol import StoreProtocol
 
 # Keys included in the REST one-shot minimal build. Daemon parent agents receive
 # the full ToolkitFactory set; this list is intentionally smaller (no shell, web,
@@ -30,6 +34,7 @@ def build_minimal(
     guardrails: GuardrailPipeline,
     unified_memory: bool = True,
     economy_enabled: bool = False,
+    store: StoreProtocol | None = None,
 ) -> list[Toolkit]:
     """Build the agreed REST one-shot toolkit subset with guardrail injection."""
     toolkits: list[Toolkit] = []
@@ -51,6 +56,7 @@ def build_minimal(
             path=comms_dir,
             agent_id=agent_id,
             guardrails=guardrails,
+            store=store,
         )
     )
 

@@ -59,11 +59,11 @@ class TestMemoryToolkit:
 
 
 class TestCommsToolkit:
-    def test_send_and_read(self, tmp_path: Path):
+    async def test_send_and_read(self, tmp_path: Path):
         sender = CommsToolkit(path=tmp_path, agent_id="agent-a")
         receiver = CommsToolkit(path=tmp_path, agent_id="agent-b")
 
-        sender.send_message("agent-b", "hello from a")
+        await sender.send_message("agent-b", "hello from a")
         result = receiver.read_inbox()
         assert "hello from a" in result
         assert "agent-a" in result
@@ -80,10 +80,10 @@ class TestCommsToolkit:
         assert "send_message" in names
         assert "read_inbox" in names
 
-    def test_bind_sets_id(self, tmp_path: Path):
+    async def test_bind_sets_id(self, tmp_path: Path):
         tk = CommsToolkit(path=tmp_path)
         tk.bind("bound-agent")
-        tk.send_message("other", "test msg")
+        await tk.send_message("other", "test msg")
         inbox_file = tmp_path / "other_inbox.jsonl"
         assert inbox_file.exists()
         assert "bound-agent" in inbox_file.read_text()

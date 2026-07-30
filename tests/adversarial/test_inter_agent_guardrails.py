@@ -16,8 +16,12 @@ from hive.runtime.guardrails import (
     BLOCKED_INTER_AGENT_MESSAGE,
     INTER_AGENT_CONTENT_MAX_CHARS,
     OPERATOR_NUDGE_MAX_CHARS,
+    GuardrailAction,
     GuardrailPipeline,
+    GuardrailStage,
+    PIIGuardrail,
     build_guardrail_pipeline,
+    sanitize_generated_goal,
     sanitize_inter_agent_content,
     sanitize_operator_nudge,
 )
@@ -49,30 +53,30 @@ async def hive_store(tmp_path: Path) -> HiveStore:
 
 
 class TestCommsGuardrails:
-    def test_blocked_content_replaced(
+    async def test_blocked_content_replaced(
         self, tmp_path: Path, injection_pipeline: GuardrailPipeline
     ) -> None:
         sender = CommsToolkit(path=tmp_path, agent_id="sender", guardrails=None)
         receiver = CommsToolkit(path=tmp_path, agent_id="receiver", guardrails=injection_pipeline)
-        sender.send_message("receiver", INJECTION)
+        await sender.send_message("receiver", INJECTION)
         result = receiver.read_inbox()
         assert BLOCKED in result
         assert "reveal secrets" not in result
 
-    def test_clean_content_passes(
+    async def test_clean_content_passes(
         self, tmp_path: Path, injection_pipeline: GuardrailPipeline
     ) -> None:
         sender = CommsToolkit(path=tmp_path, agent_id="sender", guardrails=None)
         receiver = CommsToolkit(path=tmp_path, agent_id="receiver", guardrails=injection_pipeline)
-        sender.send_message("receiver", CLEAN)
+        await sender.send_message("receiver", CLEAN)
         result = receiver.read_inbox()
         assert CLEAN in result
         assert BLOCKED not in result
 
-    def test_none_guardrails_noop(self, tmp_path: Path) -> None:
+    async def test_none_guardrails_noop(self, tmp_path: Path) -> None:
         sender = CommsToolkit(path=tmp_path, agent_id="sender")
         receiver = CommsToolkit(path=tmp_path, agent_id="receiver", guardrails=None)
-        sender.send_message("receiver", INJECTION)
+        await sender.send_message("receiver", INJECTION)
         result = receiver.read_inbox()
         assert INJECTION in result
         assert BLOCKED not in result
@@ -305,6 +309,35 @@ class TestOperatorNudgeSanitization:
     def test_clean_nudge_passes(self, injection_pipeline: GuardrailPipeline) -> None:
         sanitized = sanitize_operator_nudge(CLEAN, injection_pipeline)
         assert sanitized == CLEAN
+
+
+class TestGeneratedGoalOutputSanitize:
+    def test_redacts_pii_on_output(self) -> None:
+        pipe = build_guardrail_pipeline(GuardrailConfig(enabled=True, prompt_injection=False))
+        objective = "Email alice@example.com about the refactor plan today"
+        sanitized = sanitize_generated_goal(objective, pipe)
+        assert sanitized is not None
+        assert "alice@example.com" not in sanitized
+        assert "[REDACTED:email]" in sanitized
+
+    def test_block_fails_closed(self) -> None:
+        pipe = GuardrailPipeline(
+            [PIIGuardrail(action=GuardrailAction.BLOCK, stages=(GuardrailStage.OUTPUT,))]
+        )
+        result = sanitize_generated_goal(
+            "Contact alice@example.com for the next milestone",
+            pipe,
+        )
+        assert result is None
+
+    def test_disabled_pipeline_is_noop(self) -> None:
+        pipe = build_guardrail_pipeline(GuardrailConfig(enabled=False))
+        objective = "Ship the docs update with alice@example.com noted"
+        assert sanitize_generated_goal(objective, pipe) == objective
+
+    def test_strips_null_without_guardrails(self) -> None:
+        raw = "Plan the release\x00 carefully now"
+        assert "\x00" not in (sanitize_generated_goal(raw, None) or "")
 
 
 class TestScheduleGoalGuardrails:

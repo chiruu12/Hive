@@ -31,7 +31,10 @@ async def spawn_agent(
     body: SpawnRequest, ctx: ServerContext = Depends(get_context)
 ) -> SpawnResponse:
     """Spawn an agent from a preset profile (mirrors ``hive spawn``)."""
-    profile = AgentProfile.from_preset(body.preset, resolve_profiles_dir(ctx.hive_dir))
+    profile = AgentProfile.from_preset(
+        body.preset,
+        resolve_profiles_dir(ctx.hive_dir, config=ctx.config),
+    )
     if body.model:
         profile.model = body.model
     agent_id = f"{profile.name}-{uuid4().hex[:8]}"

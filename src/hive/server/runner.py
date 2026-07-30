@@ -43,6 +43,7 @@ def build_oneshot_agent(
         guardrails=guardrails,
         unified_memory=ctx.config.memory.unified,
         economy_enabled=ctx.config.economy.enabled,
+        store=ctx.store,
     )
 
     approval_gate = None
@@ -55,7 +56,10 @@ def build_oneshot_agent(
         )
 
     try:
-        profile = AgentProfile.from_preset(agent.name, resolve_profiles_dir(ctx.hive_dir))
+        profile = AgentProfile.from_preset(
+            agent.name,
+            resolve_profiles_dir(ctx.hive_dir, config=ctx.config),
+        )
     except Exception:
         profile = None
 

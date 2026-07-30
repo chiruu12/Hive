@@ -91,6 +91,152 @@ class TestExchangeRunner:
         result = await runner.run([p1, p2, p3])
 
         assert len(result.messages) == 3
+        # Plain-text responses fall back to broadcast (not silent round_table alias).
+        for msg in result.messages:
+            assert msg.recipient_id == "all"
+            assert set(msg.visible_to) == {"a", "b", "c"}
+
+    @pytest.mark.asyncio
+    async def test_freeform_whisper_is_private(self):
+        p1 = MockParticipant("a", "Alice", ['{"to": "b", "message": "secret for Bob"}'])
+        p2 = MockParticipant("b", "Bob", ['{"to": "all", "message": "public reply"}'])
+        p3 = MockParticipant("c", "Charlie", ["plain broadcast"])
+
+        config = ExchangeConfig(pattern="freeform", num_rounds=1)
+        runner = ExchangeRunner(config)
+        result = await runner.run([p1, p2, p3])
+
+        whisper, broadcast_json, broadcast_plain = result.messages
+        assert whisper.recipient_id == "b"
+        assert whisper.content == "secret for Bob"
+        assert set(whisper.visible_to) == {"a", "b"}
+        assert "c" not in whisper.visible_to
+
+        assert broadcast_json.recipient_id == "all"
+        assert broadcast_json.content == "public reply"
+        assert set(broadcast_json.visible_to) == {"a", "b", "c"}
+
+        assert broadcast_plain.recipient_id == "all"
+        assert "plain broadcast" in broadcast_plain.content
+
+    @pytest.mark.asyncio
+    async def test_freeform_malformed_json_fails_closed(self):
+        """Brace-looking but invalid JSON must not broadcast intended whispers."""
+        from hive.interactions.patterns.freeform import parse_freeform_address
+
+        to, msg = parse_freeform_address(
+            '{"to": "b", "message": secret}',
+            ["a", "b"],
+            "a",
+            name_labels=["Bob (b)"],
+        )
+        assert to is None
+        assert "secret" in msg
+
+        p1 = MockParticipant("a", "Alice", ['{"to": "b", "message": secret}'])
+        p2 = MockParticipant("b", "Bob", ['{"to": "all", "message": "ok"}'])
+        result = await ExchangeRunner(ExchangeConfig(pattern="freeform", num_rounds=1)).run(
+            [p1, p2]
+        )
+        assert all("secret" not in m.content for m in result.messages)
+        assert any(m.recipient_id == "all" and m.content == "ok" for m in result.messages)
+
+    @pytest.mark.asyncio
+    async def test_freeform_unknown_to_fails_closed(self):
+        """Unknown JSON recipient must not broadcast to everyone."""
+        from hive.interactions.patterns.freeform import parse_freeform_address
+
+        to, msg = parse_freeform_address(
+            '{"to": "nobody", "message": "leak"}',
+            ["a", "b", "c"],
+            "a",
+            name_labels=["Bob (b)", "Charlie (c)"],
+        )
+        assert to is None
+        assert msg == "leak"
+
+        p1 = MockParticipant("a", "Alice", ['{"to": "nobody", "message": "should drop"}'])
+        p2 = MockParticipant("b", "Bob", ['{"to": "all", "message": "ok"}'])
+        result = await ExchangeRunner(ExchangeConfig(pattern="freeform", num_rounds=1)).run(
+            [p1, p2]
+        )
+        assert all(m.content != "should drop" for m in result.messages)
+        assert any(m.recipient_id == "all" and m.content == "ok" for m in result.messages)
+
+    @pytest.mark.asyncio
+    async def test_freeform_resolves_name_label(self):
+        from hive.interactions.patterns.freeform import parse_freeform_address
+
+        to, msg = parse_freeform_address(
+            '{"to": "Bob", "message": "hi"}',
+            ["a", "b"],
+            "a",
+            name_labels=["Bob (b)"],
+        )
+        assert to == "b"
+        assert msg == "hi"
+
+        p1 = MockParticipant("a", "Alice", ['{"to": "Bob", "message": "by name"}'])
+        p2 = MockParticipant("b", "Bob", ["ok"])
+        result = await ExchangeRunner(ExchangeConfig(pattern="freeform", num_rounds=1)).run(
+            [p1, p2]
+        )
+        whisper = next(m for m in result.messages if m.sender_id == "a")
+        assert whisper.recipient_id == "b"
+        assert set(whisper.visible_to) == {"a", "b"}
+
+    @pytest.mark.asyncio
+    async def test_freeform_distinct_from_round_table(self):
+        """Whisper visibility differs from round_table's all-see-all."""
+        whisperer = MockParticipant("a", "Alice", ['{"to": "b", "message": "only Bob"}'])
+        bob = MockParticipant("b", "Bob", ["ok"])
+        charlie = MockParticipant("c", "Charlie", ["ok"])
+
+        freeform = await ExchangeRunner(ExchangeConfig(pattern="freeform", num_rounds=1)).run(
+            [whisperer, bob, charlie]
+        )
+        round_table = await ExchangeRunner(ExchangeConfig(pattern="round_table", num_rounds=1)).run(
+            [
+                MockParticipant("a", "Alice", ['{"to": "b", "message": "only Bob"}']),
+                MockParticipant("b", "Bob", ["ok"]),
+                MockParticipant("c", "Charlie", ["ok"]),
+            ]
+        )
+
+        assert set(freeform.messages[0].visible_to) == {"a", "b"}
+        assert set(round_table.messages[0].visible_to) == {"a", "b", "c"}
+        # round_table does not parse address JSON -- content stays raw.
+        assert round_table.messages[0].content.startswith("{")
+        assert freeform.messages[0].content == "only Bob"
+
+    @pytest.mark.asyncio
+    async def test_freeform_includes_address_prompt(self):
+        received: list[str] = []
+
+        class CapturingParticipant:
+            participant_id = "cap"
+            name = "Capturer"
+
+            async def respond(self, messages, context="", system_prompt=""):
+                received.append(context)
+                return '{"to": "all", "message": "ok"}'
+
+        other = MockParticipant("b", "Bob")
+        config = ExchangeConfig(pattern="freeform", num_rounds=1, topic="design")
+        await ExchangeRunner(config).run([CapturingParticipant(), other])
+
+        assert "design" in received[0]
+        assert "Other agents:" in received[0]
+        assert "Bob (b)" in received[0]
+        assert '"to"' in received[0]
+
+    @pytest.mark.asyncio
+    async def test_unknown_pattern_raises(self):
+        alice = MockParticipant("a", "Alice")
+        config = ExchangeConfig(pattern="telepathy", num_rounds=1)
+        runner = ExchangeRunner(config)
+        with pytest.raises(ValueError, match="Unknown interaction pattern"):
+            await runner.run([alice])
 
     @pytest.mark.asyncio
     async def test_visibility_round_table(self):

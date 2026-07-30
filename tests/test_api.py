@@ -199,12 +199,13 @@ class TestHiveResolveAgent:
         resolved = h._resolve_agent(aid)
         assert resolved == aid
 
-    def test_resolve_by_prefix(self, hive_root: Path) -> None:
+    def test_resolve_rejects_prefix(self, hive_root: Path) -> None:
+        """Prefix refs must not match -- MCP / CLI parity."""
         h = Hive(hive_root)
         h.init()
         aid = h.spawn("coder")
-        resolved = h._resolve_agent(aid[:10])
-        assert resolved == aid
+        with pytest.raises(ValueError, match="Agent not found"):
+            h._resolve_agent(aid[:10])
 
     def test_resolve_not_found(self, hive_root: Path) -> None:
         h = Hive(hive_root)

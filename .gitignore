@@ -224,6 +224,12 @@ tmp/
 # Agent collaboration scratch -- plans, audits, transcripts (keep local only)
 .context/
 
+# Local agent run leftovers (runtime JSONL under workspace agents/, not src/hive/agents/)
+agents/**/*.jsonl
+
+# Marshal fleet local state (runs, usage, worktrees)
+.marshal/
+
 # Experiments and logs (keep locally, not in repo)
 experiments/
 logs/

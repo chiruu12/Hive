@@ -516,6 +516,10 @@ def test_custom_stt():
 
 Built-in providers: `WhisperLocal` (mlx-whisper / faster-whisper), `GroqSTT`, `DeepgramSTT`. Use `create_stt_provider()` for auto-detection.
 
+`create_stt_provider` is fail-closed: an explicit name with a missing API key / backend raises `RuntimeError` with a clear message (e.g. set `GROQ_API_KEY` / `DEEPGRAM_API_KEY`, or install a local whisper backend). Auto-detect raises when nothing is available. Cloud providers treat permanent 4xx (including 401) as non-retryable and fail immediately.
+
+There is no dedicated `hive voice` CLI command yet. Future voice CLI entrypoints should use `_create_cli_stt_provider` in `hive.cli.main`, which prints the `RuntimeError` / `ValueError` message and exits 1 instead of dumping a traceback. Library callers catch `RuntimeError` themselves.
+
 ## 9. Custom Intent Router
 
 Use `IntentRouter` for LLM-based text classification with user-defined intents.

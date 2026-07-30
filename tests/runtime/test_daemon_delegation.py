@@ -88,6 +88,52 @@ class TestDelegateTask:
         result = await toolkit.delegate_task("coder", "Talk to myself")
         assert "Agent not found" in result
 
+    @pytest.mark.asyncio
+    async def test_delegate_rejects_id_prefix(
+        self,
+        toolkit: DaemonDelegationToolkit,
+    ) -> None:
+        """Short id prefixes must not silently match (exact id/name only)."""
+        result = await toolkit.delegate_task("reviewer-00", "Review via prefix")
+        assert "Agent not found: reviewer-00" in result
+
+    @pytest.mark.asyncio
+    async def test_delegate_resolves_exact_agent_id(
+        self,
+        toolkit: DaemonDelegationToolkit,
+        seeded_store: HiveStore,
+    ) -> None:
+        result = await toolkit.delegate_task("reviewer-002", "Review by full id")
+        assert "Delegated to reviewer" in result
+        goal = await seeded_store.get_active_goal("reviewer-002")
+        assert goal is not None
+        assert goal["objective"] == "Review by full id"
+
+    @pytest.mark.asyncio
+    async def test_delegate_ambiguous_name_fails_closed(
+        self,
+        store: HiveStore,
+    ) -> None:
+        for aid in ("coder-aaa11111", "reviewer-bbb22222", "reviewer-ccc33333"):
+            name = "coder" if aid.startswith("coder") else "reviewer"
+            await store.save_agent(
+                AgentState(
+                    agent_id=aid,
+                    name=name,
+                    role="dev",
+                    model="mock",
+                    status=AgentStatus.IDLE,
+                    workspace=".",
+                )
+            )
+        engine = DelegationEngine(store)
+        tk = DaemonDelegationToolkit(engine, store)
+        tk.bind("coder-aaa11111")
+        result = await tk.delegate_task("reviewer", "Pick one")
+        assert "Ambiguous agent name: reviewer" in result
+        assert await store.get_active_goal("reviewer-bbb22222") is None
+        assert await store.get_active_goal("reviewer-ccc33333") is None
+
 
 class TestCheckDelegation:
     @pytest.mark.asyncio
@@ -110,6 +156,26 @@ class TestCheckDelegation:
     ) -> None:
         result = await toolkit.check_delegation("del-nonexist")
         assert "not found" in result
+
+    @pytest.mark.asyncio
+    async def test_check_rejects_other_agents_delegation(
+        self,
+        seeded_store: HiveStore,
+        toolkit: DaemonDelegationToolkit,
+    ) -> None:
+        """ACL: only the delegating agent may inspect a delegation record."""
+        delegate_result = await toolkit.delegate_task("reviewer", "secret work")
+        did = delegate_result.split("id=")[1].split(")")[0]
+
+        other = DaemonDelegationToolkit(DelegationEngine(seeded_store), seeded_store)
+        other.bind("reviewer-002")
+        denied = await other.check_delegation(did)
+        assert "not found" in denied
+        assert "secret" not in denied
+        assert "Status:" not in denied
+
+        allowed = await toolkit.check_delegation(did)
+        assert "Status: pending" in allowed
 
 
 class TestListPeers:

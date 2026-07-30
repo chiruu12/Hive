@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hive.agents.existence import ExistenceLoop
+from hive.agents.goal_strategy import GeneratedGoal
 from hive.benchmark.runner import BenchmarkResult, BenchmarkRunner, ModelResult
 from hive.models.base import GenerateResult
 from hive.runtime.types import Message, Role
@@ -179,3 +182,120 @@ class TestBenchmarkRunner:
             )
 
         assert result.model_results[0].errors == 1
+
+    @pytest.mark.asyncio
+    async def test_run_goal_benchmark_timeout_counts_error_and_continues(self, tmp_path: Path):
+        """Hung generate_goal is bounded; later cycles still execute."""
+        runner = BenchmarkRunner(tmp_path)
+        call_count = 0
+
+        async def hang_then_ok(self, *args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                await asyncio.sleep(10)
+            return GeneratedGoal(objective="ship the fix")
+
+        mock_provider = MagicMock()
+        with (
+            patch("hive.benchmark.runner.create_runtime_provider", return_value=mock_provider),
+            patch.object(ExistenceLoop, "generate_goal", hang_then_ok),
+        ):
+            result = await runner.run_goal_benchmark(
+                models=["slow-model"],
+                cycles=2,
+                runs=1,
+                timeout=0.05,
+            )
+
+        mr = result.model_results[0]
+        assert mr.errors == 1
+        assert mr.goals_completed == 1
+        assert mr.total_steps == 2
+        assert mr.responses[0]["goal"] == "ship the fix"
+        assert not result.cancelled
+
+    @pytest.mark.asyncio
+    async def test_run_task_benchmark_timeout_counts_error_and_continues(self, tmp_path: Path):
+        """Hung provider call is bounded; later runs still execute (partial cleanup)."""
+        runner = BenchmarkRunner(tmp_path)
+        call_count = 0
+
+        async def hang_then_ok(*args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                await asyncio.sleep(10)
+            return _generate_result("recovered")
+
+        mock_provider = MagicMock()
+        mock_provider.generate_with_metadata = AsyncMock(side_effect=hang_then_ok)
+
+        with patch("hive.benchmark.runner.create_runtime_provider", return_value=mock_provider):
+            result = await runner.run_task_benchmark(
+                models=["slow-model"],
+                task="test",
+                runs=2,
+                timeout=0.05,
+            )
+
+        mr = result.model_results[0]
+        assert mr.errors == 1
+        assert mr.goals_completed == 1
+        assert mr.total_steps == 2
+        assert not result.cancelled
+
+    @pytest.mark.asyncio
+    async def test_run_task_benchmark_cancel_stashes_partial(self, tmp_path: Path):
+        """Outer cancel re-raises but leaves partial metrics on last_result."""
+        runner = BenchmarkRunner(tmp_path)
+        started = asyncio.Event()
+
+        async def hang_forever(*args, **kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+            return _generate_result("unreachable")
+
+        mock_provider = MagicMock()
+        mock_provider.generate_with_metadata = AsyncMock(side_effect=hang_forever)
+
+        with patch("hive.benchmark.runner.create_runtime_provider", return_value=mock_provider):
+            task = asyncio.create_task(runner.run_task_benchmark(models=["m"], task="t", runs=3))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        partial = runner.last_result
+        assert partial is not None
+        assert partial.cancelled is True
+        assert len(partial.model_results) == 1
+        assert partial.model_results[0].errors == 1
+
+    @pytest.mark.asyncio
+    async def test_run_goal_benchmark_cancel_stashes_partial(self, tmp_path: Path):
+        """Outer cancel re-raises but leaves partial metrics on last_result."""
+        runner = BenchmarkRunner(tmp_path)
+        started = asyncio.Event()
+
+        async def hang_forever(self, *args, **kwargs):
+            started.set()
+            await asyncio.sleep(3600)
+            return GeneratedGoal(objective="unreachable")
+
+        mock_provider = MagicMock()
+        with (
+            patch("hive.benchmark.runner.create_runtime_provider", return_value=mock_provider),
+            patch.object(ExistenceLoop, "generate_goal", hang_forever),
+        ):
+            task = asyncio.create_task(runner.run_goal_benchmark(models=["m"], cycles=3, runs=1))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        partial = runner.last_result
+        assert partial is not None
+        assert partial.cancelled is True
+        assert len(partial.model_results) == 1
+        assert partial.model_results[0].errors == 1

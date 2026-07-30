@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from hive.agents.state import AgentState, AgentStatus
@@ -21,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 MAX_DEPTH = 2
 MAX_CHILDREN = 5
+
+# Sub-agent names become workspace directory components (``sub-{name}-{uuid}``).
+_SAFE_SPAWN_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 class SubAgentManager:
@@ -53,6 +57,28 @@ class SubAgentManager:
             return f"Max active children ({MAX_CHILDREN}) reached. Terminate a sub-agent first."
         return None
 
+    @staticmethod
+    def _sanitize_spawn_name(name: str) -> str:
+        """Return a filesystem-safe sub-agent name or raise ``ValueError``."""
+        cleaned = name.strip() if name else ""
+        if not cleaned:
+            raise ValueError("Invalid sub-agent name: empty")
+        if ".." in cleaned or "/" in cleaned or "\\" in cleaned:
+            raise ValueError(f"Invalid sub-agent name: {name!r}")
+        if not _SAFE_SPAWN_NAME_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid sub-agent name: must be alphanumeric with - or _: {name!r}")
+        return cleaned
+
+    def _workspace_for(self, agent_id: str) -> Path:
+        """Resolve ``agent_id`` under the workspaces root; reject escapes."""
+        workspaces_root = (self._hive_dir / "workspaces").resolve()
+        workspace = (workspaces_root / agent_id).resolve()
+        try:
+            workspace.relative_to(workspaces_root)
+        except ValueError as e:
+            raise ValueError(f"Invalid sub-agent workspace for id: {agent_id!r}") from e
+        return workspace
+
     async def spawn(
         self,
         parent_agent_id: str,
@@ -67,13 +93,15 @@ class SubAgentManager:
         if error:
             raise ValueError(error)
 
+        name = self._sanitize_spawn_name(name)
+
         parent = await self._store.get_agent(parent_agent_id)
         if not model and parent:
             model = parent.model
 
         agent_id = f"sub-{name}-{uuid4().hex[:8]}"
         depth = await self.get_depth(parent_agent_id) + 1
-        workspace = str(self._hive_dir / "workspaces" / agent_id)
+        workspace = str(self._workspace_for(agent_id))
 
         state = AgentState(
             agent_id=agent_id,
@@ -171,6 +199,19 @@ class SubAgentToolkit(Toolkit):
             agent_id=sub_agent_id,
         )
 
+    async def _owned_sub_or_error(self, sub_agent_id: str) -> dict[str, Any] | str:
+        """Return the sub-agent row, or a not-found/denied error string.
+
+        Read paths must enforce the same parent ownership check as
+        ``send_instruction`` / ``terminate_sub_agent``.
+        """
+        sub = await self._store.get_sub_agent(sub_agent_id)
+        if not sub:
+            return f"Sub-agent {sub_agent_id} not found."
+        if sub["parent_agent_id"] != self._agent_id:
+            return "You can only access your own sub-agents."
+        return sub
+
     @tool()
     async def spawn_sub_agent(
         self,
@@ -222,9 +263,9 @@ class SubAgentToolkit(Toolkit):
     @tool()
     async def get_sub_agent_status(self, sub_agent_id: str) -> str:
         """Get detailed status of a sub-agent."""
-        sub = await self._store.get_sub_agent(sub_agent_id)
-        if not sub:
-            return f"Sub-agent {sub_agent_id} not found."
+        sub = await self._owned_sub_or_error(sub_agent_id)
+        if isinstance(sub, str):
+            return sub
         agent = await self._store.get_agent(sub_agent_id)
         if not agent:
             return f"Agent record missing for {sub_agent_id}."
@@ -244,6 +285,9 @@ class SubAgentToolkit(Toolkit):
     @tool()
     async def read_sub_agent_journal(self, sub_agent_id: str) -> str:
         """Read a sub-agent's notepad to see its thinking."""
+        owned = await self._owned_sub_or_error(sub_agent_id)
+        if isinstance(owned, str):
+            return owned
         if self._notepad:
             return self._notepad.read(sub_agent_id)
         return "Journal system not available."
@@ -268,9 +312,10 @@ class SubAgentToolkit(Toolkit):
     @tool()
     async def get_sub_agent_result(self, sub_agent_id: str) -> str:
         """Get the final result/output from a completed sub-agent."""
-        result = await self._manager.get_result(sub_agent_id)
-        if result is None:
-            return f"Sub-agent {sub_agent_id} not found."
+        sub = await self._owned_sub_or_error(sub_agent_id)
+        if isinstance(sub, str):
+            return sub
+        result = sub.get("result", "") or ""
         if not result:
             return f"Sub-agent {sub_agent_id} has no result yet."
         return result

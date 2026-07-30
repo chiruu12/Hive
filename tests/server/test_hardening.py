@@ -128,3 +128,33 @@ class TestSessionTtl:
         assert "expired_sessions" not in counts
         row = await store.get_session("sess-keep")
         assert row is not None and row["status"] == "running"
+
+
+class TestSessionAgentBinding:
+    @pytest.mark.asyncio
+    async def test_reject_cross_agent_session_id(self, tmp_path: Path) -> None:
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        await store.create_session("sess-a1", "agent-a", "task", user_id="alice")
+        svc = SessionService(store)
+
+        ok = await svc.resolve("alice", "agent-a", "task", session_id="sess-a1")
+        assert ok == "sess-a1"
+
+        with pytest.raises(AgentNotFoundError, match="Session not found"):
+            await svc.resolve("alice", "agent-b", "task", session_id="sess-a1")
+
+    @pytest.mark.asyncio
+    async def test_session_key_does_not_lock_out_other_agents(self, tmp_path: Path) -> None:
+        """session_key resolve is scoped by agent_id -- shared keys don't collide."""
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        await store.create_session(
+            "sess-a1", "agent-a", "task", user_id="alice", session_key="chat"
+        )
+        svc = SessionService(store)
+
+        # agent-b gets its own session for the same key instead of being locked out.
+        new_id = await svc.resolve("alice", "agent-b", "task", session_key="chat")
+        assert new_id != "sess-a1"
+        assert await svc.resolve("alice", "agent-a", "task", session_key="chat") == "sess-a1"

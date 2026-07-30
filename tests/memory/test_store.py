@@ -305,10 +305,22 @@ class TestMigrationV3:
         await store.initialize()
         await store.create_session("s1", "a1", "task", user_id="alice", session_key="chat-1")
 
-        resolved = await store.resolve_session("alice", "chat-1")
+        resolved = await store.resolve_session("alice", "chat-1", "a1")
         assert resolved is not None and resolved["session_id"] == "s1"
-        assert await store.resolve_session("bob", "chat-1") is None
+        assert await store.resolve_session("bob", "chat-1", "a1") is None
+        assert await store.resolve_session("alice", "chat-1", "a2") is None
         assert [s["session_id"] for s in await store.list_sessions(user_id="alice")] == ["s1"]
+
+    @pytest.mark.asyncio
+    async def test_session_key_scoped_per_agent(self, tmp_path: Path) -> None:
+        """Same (user, session_key) may bind independently per agent_id."""
+        store = HiveStore(tmp_path / "state.db")
+        await store.initialize()
+        await store.create_session("sess-a", "agent-a", "task", user_id="alice", session_key="chat")
+        await store.create_session("sess-b", "agent-b", "task", user_id="alice", session_key="chat")
+
+        assert (await store.resolve_session("alice", "chat", "agent-a"))["session_id"] == "sess-a"
+        assert (await store.resolve_session("alice", "chat", "agent-b"))["session_id"] == "sess-b"
 
 
 class TestConcurrencySettings:

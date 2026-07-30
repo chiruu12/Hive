@@ -110,9 +110,16 @@ class TestShellToolkit:
         assert "exit code: 0" in result
 
     @pytest.mark.asyncio
-    async def test_stderr(self, st: ShellToolkit) -> None:
+    async def test_stderr_captured(self, st: ShellToolkit, tmp_path: Path) -> None:
+        """Restricted mode uses exec (no redirects); stderr from the tool still surfaces."""
+        result = await st.shell_exec("cat missing-hive-stderr.txt")
+        assert "STDERR" in result or "No such file" in result or "exit code:" in result
+
+    @pytest.mark.asyncio
+    async def test_fd_redirect_rejected_in_restricted(self, st: ShellToolkit) -> None:
         result = await st.shell_exec("echo err >&2")
-        assert "err" in result
+        assert "not allowed" in result
+        assert "redirect" in result.lower()
 
     @pytest.mark.asyncio
     async def test_blocked_command(self, st: ShellToolkit) -> None:
@@ -212,8 +219,11 @@ class TestShellToolkit:
     def test_check_command_append_redirect(self, st: ShellToolkit) -> None:
         assert st._check_command("echo foo >> /path") is not None
 
-    def test_check_command_stderr_redirect_allowed(self, st: ShellToolkit) -> None:
-        assert st._check_command("echo foo >&2") is None
+    def test_check_command_stderr_redirect_blocked(self, st: ShellToolkit) -> None:
+        """Fd redirects need a shell; restricted mode fails closed (exec-only)."""
+        err = st._check_command("echo foo >&2")
+        assert err is not None
+        assert "redirect" in err.lower()
 
     def test_check_command_blocks_file_redirect_via_ampersand(self, st: ShellToolkit) -> None:
         assert st._check_command("echo evil >&output.txt") is not None
@@ -362,6 +372,36 @@ class TestGitToolkit:
         # without `--`, `git add -x.txt` would error and stage nothing.
         result = gt.git_commit("add dash file")
         assert "add dash file" in result
+
+    @pytest.mark.parametrize(
+        "escape_path",
+        ["../.env", "../../.env", "/etc/passwd"],
+    )
+    def test_add_rejects_workspace_escape(
+        self, gt: GitToolkit, tmp_path: Path, escape_path: str
+    ) -> None:
+        # Sibling secret outside the workspace root.
+        (tmp_path.parent / ".env").write_text("SECRET=1")
+        result = gt.git_add(escape_path)
+        assert "escapes workspace" in result
+        # Nothing outside the workspace should have been staged.
+        status = gt.git_status()
+        assert ".env" not in status
+
+    def test_add_rejects_symlink_escape(self, gt: GitToolkit, tmp_path: Path) -> None:
+        """Symlink inside the workspace must not stage a target outside it."""
+        secret = tmp_path.parent / ".env"
+        secret.write_text("SECRET=1")
+        link = tmp_path / "leak"
+        link.symlink_to(secret)
+        result = gt.git_add("leak")
+        assert "escapes workspace" in result
+        status = gt.git_status()
+        # Symlink may remain untracked (??), but must not be staged (A / M).
+        assert ".env" not in status
+        assert not any(
+            line.startswith(("A ", "M ")) and "leak" in line for line in status.splitlines()
+        )
 
     def test_init_new_repo(self, tmp_path: Path) -> None:
         new_dir = tmp_path / "fresh"

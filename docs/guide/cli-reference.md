@@ -40,9 +40,11 @@ hive start --fresh  # ignore saved state, start clean
 
 ### `hive stop`
 
-Stop a running daemon from another terminal. Reads `.hive/daemon.pid`, sends
-SIGTERM, and waits for a graceful shutdown; escalates to SIGKILL after the
-timeout.
+Stop a running daemon from another terminal. Reads `.hive/daemon.pid` (PID plus
+a process start fingerprint), verifies the live process still matches that
+identity, then sends SIGTERM and waits for a graceful shutdown; escalates to
+SIGKILL after the timeout. A recycled PID that no longer matches the fingerprint
+is treated as a stale lockfile -- Hive will not signal it.
 
 ```bash
 hive stop
@@ -163,14 +165,21 @@ hive watch --screenshot ./shots --screenshot-interval 10
 
 ### `hive doctor`
 
-Check environment health -- API keys, model availability, database state, directory structure.
+Check environment health -- API keys, model availability, database state,
+directory structure, profile path/source, config reload policy, and
+collaboration-safety posture. Warns (does not fail) when
+`guardrails.enabled` / `approval.enabled` are off, the spend kill-switch is
+unlimited, budget persistence is disabled while limits are set,
+`event_log_fsync` is off, a risky shell/developer/plugin opt-in is enabled, or
+`server.api_key` is still a placeholder. Run `hive config --apply-secure`; use
+`hive config --secure-template` to print the copyable package path.
 
 ### `hive budget`
 
 Show the daemon-level cost budget: USD and token spend against the configured
-limits (`daemon.budget_usd` / `daemon.budget_tokens`). Requires the in-process
-daemon behind the REST server (`hive serve --with-daemon`); override the
-server address with `HIVE_SERVER_URL`.
+limits (`daemon.budget_usd` / `daemon.budget_tokens`). The command uses the
+in-process REST daemon when available and otherwise reads the standalone
+`.hive/budget.json` ledger. Override the server address with `HIVE_SERVER_URL`.
 
 ```bash
 hive budget
@@ -271,14 +280,30 @@ hive threads --agent coder
 ### `hive config`
 
 View, set, or validate `.hive/config.yaml` without opening an editor. Set
-values are validated against the config schema before saving.
+values are validated against the config schema before saving. Unknown keys
+(typos) are rejected and the file is left unchanged.
 
 ```bash
-hive config                          # show all config
-hive config daemon.heartbeat         # show one key
+hive config                          # persisted YAML only
+hive config --persisted              # explicit persisted view
+hive config --effective              # persisted + .env/environment
+hive config --live                   # API/embedded-daemon memory via REST
+hive config daemon.heartbeat         # show one persisted key
 hive config daemon.heartbeat 30      # set a value
-hive config --validate               # validate without starting the daemon
+hive config --secure-template        # print copyable installed template path
+hive config --apply-secure           # merge production template
+hive config --validate               # validate effective config
 ```
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Show/validate OK, or write needs no restart of a running daemon |
+| `1` | Invalid/unknown key or value (nothing written on set) |
+| `2` | Set succeeded, a daemon is running, and one or more keys require `hive restart` |
+
+`--live` reads `GET /config`. It reports whether the snapshot belongs to the
+API server or an embedded daemon, plus pending restart-required differences.
+A standalone `hive start` process does not expose its in-memory snapshot.
 
 ### `hive profiles`
 
@@ -289,7 +314,9 @@ hive profiles              # table of name, role, model
 hive profiles coder        # print coder.yaml
 ```
 
-Looks in `./profiles/` first, then `.hive/profiles/`.
+Resolution is shared by CLI, daemon, and API: `HIVE_PROFILES_DIR` or
+`profiles_dir`, then `<project>/profiles/`, then the package-shipped profiles.
+The command prints both the resolved path and source.
 
 ## Models & Benchmarking
 
@@ -310,6 +337,7 @@ hive benchmark --models anthropic:lite --task "Explain recursion"
 |------|---------|-------------|
 | `--models` | required | Comma-separated model specs |
 | `--task` | | Single task to benchmark |
+| `--timeout` | `0` | Per-run timeout seconds (`0` = none; timed-out runs count as errors) |
 | `--cycles` | `5` | Cycles per run |
 | `--runs` | `1` | Runs per model |
 | `--output` | | Output file path |
@@ -362,6 +390,26 @@ Run an agent from a YAML config file.
 
 ```bash
 hive agent run examples/06_cli_agent.yaml
+```
+
+## Voice / STT
+
+There is no dedicated `hive voice` command yet. Speech-to-text is a library
+API (`hive.stt.create_stt_provider`) used by examples such as
+`examples/22_voice_agent.py` and by host apps (e.g. Mutter).
+
+`create_stt_provider` is fail-closed: a missing API key or unavailable backend
+raises `RuntimeError` with a clear message (set `GROQ_API_KEY` /
+`DEEPGRAM_API_KEY`, or install `mlx-whisper` / `faster-whisper`). Unknown names
+raise `ValueError`.
+
+When a voice CLI entrypoint is added, call `_create_cli_stt_provider` in
+`hive.cli.main` so those errors print as a red message and exit 1 instead of a
+traceback. Library / API callers should catch `RuntimeError` themselves.
+
+```bash
+pip install 'hive-agent[voice]'   # audio + hotkeys extras
+# Plus one of: mlx-whisper, GROQ_API_KEY, or DEEPGRAM_API_KEY
 ```
 
 ## REST API Server

@@ -11,7 +11,7 @@ from typing import Any
 from hive.agents.delegation import DelegationEngine
 from hive.agents.goal_strategy import GoalStrategy
 from hive.agents.identity import IdentityManager
-from hive.agents.profile import AgentProfile
+from hive.agents.profile import AgentProfile, resolve_profiles_dir
 from hive.agents.specialization import SpecializationTracker
 from hive.agents.state import AgentState
 from hive.agents.suffering import SufferingState
@@ -107,7 +107,7 @@ class HiveDaemon:
         self._swarm_policy: SwarmPolicy = swarm_policy or PassiveSwarmPolicy()
         self._notepad = NotepadManager(hive_dir)
         self._sub_agents = SubAgentManager(self._store, hive_dir)
-        self._a2a_store = A2AStore(hive_dir)
+        self._a2a_store = A2AStore(hive_dir, store=self._store)
         self._delegation._a2a_store = self._a2a_store
 
         # Wake sources — allow external events to interrupt the heartbeat sleep.
@@ -145,12 +145,17 @@ class HiveDaemon:
         self._memories: dict[str, SemanticMemory] = {}
         self._suffering: dict[str, SufferingState] = {}
         self._personas: dict[str, Persona] = {}
+        # Persona rebuild stamps track the profile (mtime_ns, size) that produced
+        # each cached Persona; otherwise YAML edits leave behavior stale.
+        self._persona_stamps: dict[str, tuple[int, int] | None] = {}
         # Per-agent caches reused across cycles (B3). Provider invalidates when the
         # agent's model changes; profile when its YAML file changes on disk.
         self._provider_cache: dict[str, tuple[str, BaseProvider]] = {}
         self._profile_cache: dict[str, tuple[tuple[int, int] | None, AgentProfile]] = {}
+        # Unified profile source (config/env, project, then package) used by the
+        # per-cycle cache in AgentContextCache.load_profile.
+        self._profiles_dir = resolve_profiles_dir(hive_dir, config=cfg)
         self._cycle_count = 0
-        self._crisis_counts: dict[str, int] = {}
         self._profiles = profiles or []
         self._fresh = fresh
         self._hooks = HookRegistry()
@@ -261,10 +266,19 @@ class HiveDaemon:
         if self._budget_persist:
             self._budget.save_to(self._budget_ledger_path)
 
-    def persist_budget(self) -> None:
-        """Write spent totals to disk when persistence is enabled."""
+    async def persist_budget(self) -> None:
+        """Write spent totals to disk under the budget lock when persistence is on."""
         if self._budget_persist:
-            self._budget.save_to(self._budget_ledger_path)
+            await self._budget.save_to_locked(self._budget_ledger_path)
+
+    def budget_persist_path(self) -> Path | None:
+        """Ledger path for lock-safe commits, or None when persistence is off."""
+        return self._budget_ledger_path if self._budget_persist else None
+
+    @property
+    def live_config(self) -> Any:
+        """The daemon's current in-memory effective configuration snapshot."""
+        return get_config()
 
     @property
     def paused(self) -> bool:

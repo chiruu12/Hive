@@ -11,7 +11,7 @@ from hive.agents.approval import ApprovalPolicy, StoreApprovalGate
 from hive.config import ApprovalConfig
 from hive.memory.store import HiveStore
 from hive.runtime.agent import Agent
-from hive.runtime.types import GenerateResult, Message, TaskStatus, ToolCall
+from hive.runtime.types import GenerateResult, Message, Role, TaskStatus, ToolCall
 from hive.tools import Toolkit, tool
 from hive.tools.base import Tool
 
@@ -162,6 +162,53 @@ class TestRuntimeGating:
         # Denied tool does not execute; the model sees the denial and finishes.
         assert r2.status == TaskStatus.COMPLETED
         assert r2.output == "understood"
+
+    @pytest.mark.asyncio
+    async def test_pending_stops_sibling_tools(self, tmp_path: Path) -> None:
+        """First PENDING in a multi-tool turn must not execute remaining tools."""
+        store = HiveStore(tmp_path / "s.db")
+        await store.initialize()
+        executed: list[str] = []
+
+        class MixedToolkit(Toolkit):
+            @tool(requires_approval=True)
+            def danger(self, target: str) -> str:
+                """Gated tool."""
+                executed.append(f"danger:{target}")
+                return "ran-danger"
+
+            @tool()
+            def safe(self) -> str:
+                """Ungated sibling."""
+                executed.append("safe")
+                return "ran-safe"
+
+        agent = Agent(
+            name="a1",
+            model=MockProvider(  # type: ignore[arg-type]
+                [
+                    Message.assistant(
+                        "",
+                        [
+                            ToolCall(id="tc1", name="danger", arguments={"target": "x"}),
+                            ToolCall(id="tc2", name="safe", arguments={}),
+                        ],
+                    )
+                ]
+            ),
+            toolkits=[MixedToolkit()],
+            agent_id="a1",
+            approval_gate=_gate(store),
+        )
+        result = await _run(agent)
+        assert result.status == TaskStatus.WAITING_APPROVAL
+        assert executed == []
+        assert result.approval_ids
+        # Transcript must include a skipped stub for the sibling (well-formed).
+        tool_contents = [
+            m.content for m in agent._last_conversation_messages if m.role is Role.TOOL
+        ]
+        assert any("Skipped 'safe'" in (c or "") for c in tool_contents)
 
 
 async def _run(agent: Agent) -> Any:

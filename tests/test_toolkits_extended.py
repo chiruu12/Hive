@@ -227,3 +227,119 @@ class TestCommsToolkit:
         tools = tk.get_tools()
         names = {t.name for t in tools}
         assert names == {"send_message", "read_inbox"}
+
+
+class TestCommsToolkitACL:
+    """send_message must reject bad IDs and (when store is set) unknown agents."""
+
+    @pytest.mark.asyncio
+    async def test_rejects_empty_target(self, tmp_path: Path) -> None:
+        tk = CommsToolkit(path=tmp_path, agent_id="sender")
+        result = await tk.send_message("", "hi")
+        assert "Invalid target agent" in result
+        assert list(tmp_path.glob("*_inbox.jsonl")) == []
+
+    @pytest.mark.asyncio
+    async def test_rejects_path_traversal(self, tmp_path: Path) -> None:
+        tk = CommsToolkit(path=tmp_path, agent_id="sender")
+        for bad in ("../etc/passwd", "..\\windows", "foo/bar", "a\\b"):
+            result = await tk.send_message(bad, "hi")
+            assert "Invalid target agent" in result, bad
+        assert list(tmp_path.glob("*_inbox.jsonl")) == []
+
+    @pytest.mark.asyncio
+    async def test_store_rejects_unknown_agent(self, tmp_path: Path) -> None:
+        from hive.agents.state import AgentState, AgentStatus
+        from hive.memory.store import HiveStore
+
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        await store.save_agent(
+            AgentState(
+                agent_id="agent-a",
+                name="alice",
+                role="tester",
+                model="test",
+                status=AgentStatus.IDLE,
+            )
+        )
+        tk = CommsToolkit(path=tmp_path / "comms", agent_id="agent-a", store=store)
+        result = await tk.send_message("ghost", "hi")
+        assert result.startswith("Agent not found:")
+        assert not (tmp_path / "comms" / "ghost_inbox.jsonl").exists()
+
+    @pytest.mark.asyncio
+    async def test_store_allows_existing_agent_id(self, tmp_path: Path) -> None:
+        from hive.agents.state import AgentState, AgentStatus
+        from hive.memory.store import HiveStore
+
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        for aid, name in [("agent-a", "alice"), ("agent-b", "bob")]:
+            await store.save_agent(
+                AgentState(
+                    agent_id=aid,
+                    name=name,
+                    role="tester",
+                    model="test",
+                    status=AgentStatus.IDLE,
+                )
+            )
+        tk = CommsToolkit(path=tmp_path / "comms", agent_id="agent-a", store=store)
+        result = await tk.send_message("agent-b", "hello")
+        assert result == "Sent to agent-b"
+        inbox = tmp_path / "comms" / "agent-b_inbox.jsonl"
+        assert inbox.exists()
+        assert "hello" in inbox.read_text()
+
+    @pytest.mark.asyncio
+    async def test_store_resolves_unique_name_to_agent_id(self, tmp_path: Path) -> None:
+        from hive.agents.state import AgentState, AgentStatus
+        from hive.memory.store import HiveStore
+
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        await store.save_agent(
+            AgentState(
+                agent_id="coder-abc12345",
+                name="coder",
+                role="dev",
+                model="test",
+                status=AgentStatus.IDLE,
+            )
+        )
+        tk = CommsToolkit(path=tmp_path / "comms", agent_id="sender", store=store)
+        result = await tk.send_message("coder", "ping")
+        assert result == "Sent to coder-abc12345"
+        assert (tmp_path / "comms" / "coder-abc12345_inbox.jsonl").exists()
+        assert not (tmp_path / "comms" / "coder_inbox.jsonl").exists()
+
+    @pytest.mark.asyncio
+    async def test_store_rejects_ambiguous_name(self, tmp_path: Path) -> None:
+        from hive.agents.state import AgentState, AgentStatus
+        from hive.memory.store import HiveStore
+
+        store = HiveStore(tmp_path / "hive.db")
+        await store.initialize()
+        for aid in ("coder-11111111", "coder-22222222"):
+            await store.save_agent(
+                AgentState(
+                    agent_id=aid,
+                    name="coder",
+                    role="dev",
+                    model="test",
+                    status=AgentStatus.IDLE,
+                )
+            )
+        tk = CommsToolkit(path=tmp_path / "comms", agent_id="sender", store=store)
+        result = await tk.send_message("coder", "ping")
+        assert result.startswith("Ambiguous target agent:")
+        assert list((tmp_path / "comms").glob("*_inbox.jsonl")) == []
+
+    @pytest.mark.asyncio
+    async def test_without_store_demo_mode_still_writes(self, tmp_path: Path) -> None:
+        """Demos / standalone agents omit store; path-safe IDs still deliver."""
+        tk = CommsToolkit(path=tmp_path, agent_id="researcher")
+        result = await tk.send_message("writer", "research done")
+        assert result == "Sent to writer"
+        assert (tmp_path / "writer_inbox.jsonl").exists()

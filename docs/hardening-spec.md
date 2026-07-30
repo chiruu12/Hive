@@ -1,10 +1,14 @@
 # Hive Framework Hardening Specification
 
 **Version:** 1.0
-**Date:** 2026-07-22
-**Related:** [Security Audit Report](./security-audit-2026-07-22.md)
+**Date:** 2026-07-22 (status narrative updated 2026-07-30)
+**Package version (current):** 0.6.1 -- **0.7.0** is the planned release cut
+**Related:** [Security Audit Report](./security-audit-2026-07-22.md),
+[Hardening Guide](./hardening-guide.md)
 
-This document contains detailed implementation specifications for each hardening change, including prompts that can be used to implement the changes.
+This document contains detailed implementation specifications for each hardening
+change. Status labels "Implemented (0.7.0)" mean present in the current tree and
+part of the 0.7.0 migration narrative; PyPI still reports 0.6.1 until that cut.
 
 ---
 
@@ -91,9 +95,10 @@ Files to modify:
 
 LinkToolkit routes HTTP fetches through shared SSRF guards in `url_safety.py`. The helpers:
 1. Validate URL scheme (http/https only)
-2. Resolve DNS and check for private/loopback/link-local IPs
-3. Return validated IP for connection pinning (prevents DNS rebinding)
+2. Resolve DNS and check for private/loopback/link-local/CGNAT (`100.64.0.0/10`) IPs
+3. Return validated IP for connection pinning (HTTP and HTTPS; HTTPS also sets SNI)
 4. Apply to both `scrape_link()` and `save_link()` methods
+5. Re-validate every redirect hop before following it
 
 ### Implementation Prompt
 
@@ -451,7 +456,9 @@ For each hardening change:
 
 ### For Users Upgrading from 0.6.x
 
-Defaults changed in 0.7.0. You must **opt in explicitly** to restore prior behavior.
+When 0.7.0 is cut (or when using a tree that already flipped these defaults),
+you must **opt in explicitly** to restore prior 0.6.x behavior. Package
+metadata remains 0.6.1 until that release.
 
 1. **Shell commands:** Default is now `false`. If your agents rely on `python`, `curl`, or other dev commands, add to `.hive/config.yaml`:
    ```yaml

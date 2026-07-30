@@ -348,3 +348,36 @@ def sanitize_operator_nudge(
     if finding.blocked:
         return BLOCKED_INTER_AGENT_MESSAGE
     return finding.text
+
+
+# Goals are capped at 500 chars by :func:`hive.agents.goal_persistence.validate_goal`.
+GENERATED_GOAL_MAX_CHARS = 500
+
+
+def sanitize_generated_goal(
+    content: str,
+    guardrails: GuardrailPipeline | None = None,
+    *,
+    max_length: int = GENERATED_GOAL_MAX_CHARS,
+    agent_id: str = "",
+) -> str | None:
+    """Sanitize a model-generated goal objective before persistence.
+
+    Always strips null bytes / path-traversal markers and caps length. When a
+    non-empty guardrail pipeline is provided, runs the OUTPUT stage (mirror of
+    :func:`sanitize_operator_nudge` on INPUT). Returns ``None`` when blocked so
+    callers fail closed and skip ``save_generated_goal``.
+    """
+    text = _minimal_inter_agent_sanitize(content, max_length)
+    if not guardrails:
+        return text
+    finding = guardrails.run(text, GuardrailStage.OUTPUT)
+    if finding.triggered:
+        logger.info(
+            "Generated-goal OUTPUT guardrail triggered for agent %s: %s",
+            agent_id or "?",
+            ", ".join(finding.reasons) or finding.action.value,
+        )
+    if finding.blocked:
+        return None
+    return finding.text

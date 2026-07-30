@@ -51,7 +51,7 @@ def factory(tmp_path: Path, hive_store: HiveStore) -> ToolkitFactory:
         delegation=DelegationEngine(hive_store),
         notepad=NotepadManager(hive_dir / "notepads"),
         sub_agents=SubAgentManager(hive_store, hive_dir),
-        a2a_store=A2AStore(hive_dir / "a2a"),
+        a2a_store=A2AStore(hive_dir / "a2a", store=hive_store),
         economy_enabled=False,
         plugin_toolkits=[],
         get_memory=get_memory,
@@ -82,6 +82,18 @@ class TestGuardrailInjection:
         toolkits = factory.build("agent-001", is_sub_agent=False)
         comms = next(tk for tk in toolkits if type(tk).__name__ == "CommsToolkit")
         assert comms._guardrails is sentinel  # noqa: SLF001
+        assert comms._store is factory._store  # noqa: SLF001
+
+    def test_a2a_toolkit_uses_store_backed_a2a(self, factory: ToolkitFactory) -> None:
+        sentinel = MagicMock()
+        sentinel.__bool__ = lambda self: True  # type: ignore[method-assign]
+        factory._guardrails = sentinel
+        toolkits = factory.build("agent-001", is_sub_agent=False)
+        a2a_tk = next(tk for tk in toolkits if type(tk).__name__ == "A2AToolkit")
+        assert a2a_tk._guardrails is sentinel  # noqa: SLF001
+        assert a2a_tk._a2a is factory._a2a_store  # noqa: SLF001
+        assert a2a_tk._a2a._store is factory._store  # noqa: SLF001
+        assert a2a_tk._store is factory._store  # noqa: SLF001
 
 
 class TestToolNamesCache:
@@ -150,16 +162,19 @@ class TestSecureMinimalFactory:
         (hive_dir / "agent_memory").mkdir()
         guardrails = build_guardrail_pipeline(GuardrailConfig())
 
+        store = MagicMock(name="hive_store")
         toolkits = build_minimal(
             hive_dir=hive_dir,
             agent_id="agent-rest",
             comms_dir=hive_dir / "comms",
             memory_dir=hive_dir / "agent_memory",
             guardrails=guardrails,
+            store=store,
         )
         comms = next(tk for tk in toolkits if isinstance(tk, CommsToolkit))
         assert comms._guardrails is guardrails  # noqa: SLF001
         assert comms._agent_id == "agent-rest"  # noqa: SLF001
+        assert comms._store is store  # noqa: SLF001
         assert REST_MINIMAL_TOOLKIT_KEYS == frozenset({"memory", "comms", "world"})
 
     def test_minimal_subset_excludes_shell(self, tmp_path: Path) -> None:

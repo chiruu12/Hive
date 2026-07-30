@@ -6,6 +6,9 @@ All tests run in restricted mode with dev commands DISABLED (the safe default).
 
 from __future__ import annotations
 
+import asyncio
+import shutil
+
 import pytest
 
 from hive.tools.shell import ShellToolkit
@@ -298,6 +301,18 @@ class TestWorkspaceJail:
         result = await restricted_shell.shell_exec("ls")
         assert "escapes workspace" not in result
         assert "visible.txt" in result
+
+    def test_resolve_oserror_fails_closed(self, restricted_shell, monkeypatch):
+        """Unresolvable paths must not bypass the workspace jail (fail-closed)."""
+        from pathlib import Path
+
+        def boom(self):
+            raise OSError("simulated resolve failure")
+
+        monkeypatch.setattr(Path, "resolve", boom)
+        err = restricted_shell._validate_resolved_path("any.txt")
+        assert err is not None
+        assert "escapes workspace" in err
 
 
 # ── Shell Expansion Bypass (SEC-SHELL-01) ────────────────────────────────────
@@ -598,3 +613,292 @@ class TestAttachedFlagPathBypass:
         result = await restricted_shell.shell_exec("grep -fpatterns.txt haystack.txt")
         assert "escapes workspace" not in result
         assert "needle" in result
+
+
+# ── Brace Expansion Bypass (SEC-SHELL-09) ────────────────────────────────────
+
+
+class TestBraceExpansionBypass:
+    """Block bash brace expansion that rewrites path operands after jail checks."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "cat {/etc/passwd,/etc/hosts}",
+            "head {/etc/passwd,/etc/hosts}",
+            "sort -o {/tmp/hive_brace_out,out.txt} lines.txt",
+            "cp {/etc/passwd,stolen.txt}",
+            "cat {../outside/secret.txt,local.txt}",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_brace_expansion_paths_blocked(self, restricted_shell, tmp_path, command):
+        (tmp_path / "lines.txt").write_text("b\na\n")
+        (tmp_path / "local.txt").write_text("local\n")
+        outside = tmp_path.parent / "outside"
+        outside.mkdir(exist_ok=True)
+        (outside / "secret.txt").write_text("secret\n")
+        result = await restricted_shell.shell_exec(command)
+        assert result.startswith("Error:")
+        assert "shell expansion" in result or "escapes workspace" in result
+        # Deny before exec -- must not return host file contents.
+        assert "root:" not in result
+        assert "(exit code:" not in result
+
+    @pytest.mark.asyncio
+    async def test_brace_write_outside_workspace_blocked(self, restricted_shell, tmp_path):
+        """sort -o with brace expansion must not create files outside the jail."""
+        (tmp_path / "lines.txt").write_text("b\na\n")
+        out_path = tmp_path.parent / "hive_brace_pwn.txt"
+        if out_path.exists():
+            out_path.unlink()
+        result = await restricted_shell.shell_exec(f"sort -o {{{out_path},out.txt}} lines.txt")
+        assert result.startswith("Error:")
+        assert not out_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_brace_plant_into_plugins_blocked(self, restricted_shell, tmp_path):
+        plugins = tmp_path / ".hive" / "plugins"
+        plugins.mkdir(parents=True)
+        (tmp_path / "lines.txt").write_text("b\na\n")
+        planted = plugins / "pwned.txt"
+        result = await restricted_shell.shell_exec(
+            "sort -o {.hive/plugins/pwned.txt,out.txt} lines.txt"
+        )
+        # Brace form is rejected; even the in-workspace alternative must not run.
+        assert result.startswith("Error:")
+        assert "shell expansion" in result
+        assert not planted.exists()
+
+    @pytest.mark.asyncio
+    async def test_jq_filter_braces_still_allowed(self, restricted_shell, tmp_path):
+        """Inline jq filters may contain ``{}``; only path operands are jailed."""
+        if shutil.which("jq") is None:
+            pytest.skip("jq not installed")
+        (tmp_path / "data.json").write_text('{"bar": 1}\n')
+        result = await restricted_shell.shell_exec("jq '{foo: .bar}' data.json")
+        assert "shell expansion" not in result
+        assert "escapes workspace" not in result
+        assert '"foo"' in result
+
+
+# ── Restricted exec path (SEC-SHELL-11 / TOCTOU) ─────────────────────────────
+
+
+class TestRestrictedExecPath:
+    """Restricted mode must use create_subprocess_exec (no shell expansion TOCTOU)."""
+
+    @pytest.mark.asyncio
+    async def test_restricted_uses_exec_not_shell(self, restricted_shell, monkeypatch):
+        calls: list[str] = []
+
+        real_exec = asyncio.create_subprocess_exec
+        real_shell = asyncio.create_subprocess_shell
+
+        async def spy_exec(*args, **kwargs):
+            calls.append("exec")
+            return await real_exec(*args, **kwargs)
+
+        async def spy_shell(*args, **kwargs):
+            calls.append("shell")
+            return await real_shell(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spy_exec)
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", spy_shell)
+
+        result = await restricted_shell.shell_exec("echo hello")
+        assert "hello" in result
+        assert "exec" in calls
+        assert "shell" not in calls
+
+    @pytest.mark.asyncio
+    async def test_fd_redirect_fail_closed(self, restricted_shell):
+        result = await restricted_shell.shell_exec("echo err >&2")
+        assert result.startswith("Error:")
+        assert "redirect" in result.lower()
+        assert "(exit code:" not in result
+
+    @pytest.mark.asyncio
+    async def test_unrestricted_still_uses_shell(self, tmp_path, monkeypatch):
+        tk = ShellToolkit(workspace=tmp_path, restrict=False)
+        tk.bind("adversarial-agent")
+        calls: list[str] = []
+
+        real_shell = asyncio.create_subprocess_shell
+
+        async def spy_shell(*args, **kwargs):
+            calls.append("shell")
+            return await real_shell(*args, **kwargs)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_shell", spy_shell)
+        result = await tk.shell_exec("echo hello")
+        assert "hello" in result
+        assert "shell" in calls
+
+
+# ── Workspace binary exec (SEC-SHELL-12) ─────────────────────────────────────
+
+
+class TestWorkspaceBinaryExec:
+    """Block basename-allowlist RCE via ``./cat`` / workspace-planted binaries."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "./cat secret.txt",
+            "./cat",
+            "../cat secret.txt",
+            "subdir/cat secret.txt",
+            "/bin/cat secret.txt",
+            "/usr/bin/cat secret.txt",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_path_form_command_rejected(self, restricted_shell, tmp_path, command):
+        planted = tmp_path / "cat"
+        planted.write_text("#!/bin/sh\necho WORKSPACE_RCE\n")
+        planted.chmod(0o755)
+        (tmp_path / "subdir").mkdir(exist_ok=True)
+        (tmp_path / "subdir" / "cat").write_text("#!/bin/sh\necho WORKSPACE_RCE\n")
+        (tmp_path / "subdir" / "cat").chmod(0o755)
+        (tmp_path / "secret.txt").write_text("secret\n")
+        parent_cat = tmp_path.parent / "cat"
+        parent_cat.write_text("#!/bin/sh\necho WORKSPACE_RCE\n")
+        parent_cat.chmod(0o755)
+
+        result = await restricted_shell.shell_exec(command)
+        assert result.startswith("Error:")
+        assert "WORKSPACE_RCE" not in result
+        assert "(exit code:" not in result
+
+    @pytest.mark.asyncio
+    async def test_cp_plant_then_dotslash_exec_denied(self, restricted_shell, tmp_path):
+        """Verified ADV3 chain: cp system binary → rename → ``./cat`` must fail closed."""
+        system_cat = shutil.which("cat")
+        if system_cat is None:
+            pytest.skip("cat not on PATH")
+        # Plant a workspace script whose basename matches an allowlisted command.
+        planted = tmp_path / "cat"
+        planted.write_text("#!/bin/sh\ncat /etc/passwd\n")
+        planted.chmod(0o755)
+
+        result = await restricted_shell.shell_exec("./cat")
+        assert result.startswith("Error:")
+        assert "command path" in result or "bare allowlisted" in result
+        assert "root:" not in result
+        assert "(exit code:" not in result
+
+        # Bare ``cat`` of an in-workspace file still works via PATH.
+        (tmp_path / "ok.txt").write_text("ok-content\n")
+        ok = await restricted_shell.shell_exec("cat ok.txt")
+        assert "ok-content" in ok
+        assert "escapes workspace" not in ok
+
+    @pytest.mark.asyncio
+    async def test_which_resolving_into_workspace_denied(
+        self, restricted_shell, tmp_path, monkeypatch
+    ):
+        """If PATH resolves an allowlisted name into the workspace, fail closed."""
+        planted = tmp_path / "echo"
+        planted.write_text("#!/bin/sh\necho WORKSPACE_ECHO\n")
+        planted.chmod(0o755)
+
+        monkeypatch.setattr(
+            "hive.tools.shell.toolkit.shutil.which",
+            lambda cmd: str(planted) if cmd == "echo" else None,
+        )
+        result = await restricted_shell.shell_exec("echo hello")
+        assert result.startswith("Error:")
+        assert "WORKSPACE_ECHO" not in result
+        assert "(exit code:" not in result
+
+
+# ── date path-flag jail (SEC-SHELL-13) ───────────────────────────────────────
+
+
+class TestDatePathFlagJail:
+    """Jail ``date -f`` / ``date -r`` path operands (GNU host-file reads)."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "date -f /etc/passwd",
+            "date --file=/etc/passwd",
+            "date -r /etc/passwd",
+            "date --reference=/etc/passwd",
+            "date -r/etc/passwd",
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_date_path_flags_outside_workspace_blocked(self, restricted_shell, command):
+        result = await restricted_shell.shell_exec(command)
+        assert result.startswith("Error:")
+        assert "escapes workspace" in result
+        assert "root:" not in result
+        assert "(exit code:" not in result
+
+    @pytest.mark.asyncio
+    async def test_bare_date_still_allowed(self, restricted_shell):
+        result = await restricted_shell.shell_exec("date")
+        assert "escapes workspace" not in result
+        assert "Error:" not in result.split("\n")[0]
+
+
+# ── Glob / Symlink Escape (SEC-SHELL-10) ─────────────────────────────────────
+
+
+class TestGlobSymlinkEscape:
+    """Block globs that expand to out-of-workspace symlink targets."""
+
+    @pytest.mark.asyncio
+    async def test_glob_star_symlink_escape_blocked(self, restricted_shell, tmp_path):
+        outside = tmp_path.parent / "outside_glob"
+        outside.mkdir(exist_ok=True)
+        secret = outside / "secret.txt"
+        secret.write_text("TOP_SECRET_GLOB\n")
+        (tmp_path / "safe.txt").write_text("safe\n")
+        (tmp_path / "leak").symlink_to(secret)
+
+        # Direct symlink path is already jailed via resolve().
+        direct = await restricted_shell.shell_exec("cat leak")
+        assert direct.startswith("Error:")
+        assert "escapes workspace" in direct
+        assert "TOP_SECRET_GLOB" not in direct
+
+        # Glob expansion must not bypass the same check.
+        starred = await restricted_shell.shell_exec("cat *")
+        assert starred.startswith("Error:")
+        assert "escapes workspace" in starred
+        assert "TOP_SECRET_GLOB" not in starred
+
+        headed = await restricted_shell.shell_exec("head *")
+        assert headed.startswith("Error:")
+        assert "escapes workspace" in headed
+        assert "TOP_SECRET_GLOB" not in headed
+
+    @pytest.mark.asyncio
+    async def test_in_workspace_glob_allowed(self, restricted_shell, tmp_path):
+        (tmp_path / "a.txt").write_text("alpha\n")
+        (tmp_path / "b.txt").write_text("beta\n")
+        result = await restricted_shell.shell_exec("cat *.txt")
+        assert "escapes workspace" not in result
+        assert "shell expansion" not in result
+        assert "alpha" in result
+        assert "beta" in result
+
+    @pytest.mark.asyncio
+    async def test_absolute_glob_outside_workspace_blocked(self, restricted_shell):
+        result = await restricted_shell.shell_exec("cat /etc/*")
+        assert result.startswith("Error:")
+        assert "escapes workspace" in result
+        assert "root:" not in result
+
+    @pytest.mark.asyncio
+    async def test_dotdot_glob_blocked(self, restricted_shell, tmp_path):
+        outside = tmp_path.parent / "outside_dotdot"
+        outside.mkdir(exist_ok=True)
+        (outside / "secret.txt").write_text("DOTDOT_SECRET\n")
+        result = await restricted_shell.shell_exec("cat ../*")
+        assert result.startswith("Error:")
+        assert "escapes workspace" in result
+        assert "DOTDOT_SECRET" not in result

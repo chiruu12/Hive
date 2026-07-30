@@ -30,8 +30,10 @@ class NudgeRequest(BaseModel):
 
 
 class TaskRequest(BaseModel):
-    instruction: str
-    max_steps: int = 25
+    instruction: str = Field(min_length=1)
+    # Bound max_steps so a bad client cannot force an unbounded ReAct loop.
+    # Default stays 25 (same as Agent/Task); ge=1 rejects zero/negative footguns.
+    max_steps: int = Field(default=25, ge=1, le=500)
     # Optional session binding (multi-tenant). When omitted, an anonymous session
     # scoped to the caller's user is created.
     session_id: str | None = None

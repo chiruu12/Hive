@@ -42,7 +42,8 @@ hive.start(heartbeat=10, cycles=50)
 
 ## Operating a Running Daemon
 
-The daemon writes its PID to `.hive/daemon.pid`, so it can be controlled
+The daemon writes its PID and a process start fingerprint to `.hive/daemon.pid`,
+so it can be controlled
 from any other terminal in the same project directory:
 
 ```bash
@@ -73,9 +74,10 @@ The same operations are available over REST: per-agent
 
 ## Config hot-reload vs restart
 
-`PATCH /config` (and manual edits to `.hive/config.yaml`) validate and write
-immediately. The running daemon **does not** reload every field on each change —
-only a documented hot subset is applied on the next heartbeat via
+`hive config <key> <value>` and `PATCH /config` validate before writing.
+Manual YAML edits are validated only when you run `hive config --validate` or
+start/reload a process. The running daemon **does not** reload every field on
+each change -- only a documented hot subset is applied on the next heartbeat via
 `HiveDaemon.reload_config()`. Everything else requires `hive restart`.
 
 | Key / prefix | Live reload? | Notes |
@@ -96,8 +98,11 @@ only a documented hot subset is applied on the next heartbeat via
 | `economy.*`, `model.*`, `memory.*`, `server.*`, `suffering.*` | **Restart** | World layer, providers, API auth |
 | `seed`, `profiles_dir` | **Restart** | RNG / profile discovery |
 
-`PATCH /config` returns a `reload` map per changed key (`applied` or
-`restart_required`). Disable per-agent toolkit reuse with
+CLI writes and `PATCH /config` return/report a reload classification per changed
+key (`applied` or `restart_required`). If no daemon is running, persisted values
+apply on the next start and no immediate restart is needed. `GET /config`
+separates persisted, effective, and API-process live values and reports pending
+restart-only differences. Disable per-agent toolkit reuse with
 `daemon.toolkit_cache: false` if you need to force fresh toolkit instances each
 cycle without restarting.
 
@@ -126,8 +131,10 @@ daemon:
 ```
 
 Set `budget_reserve_*` to at least your typical per-phase LLM cost so the
-reservation model can enforce a hard ceiling under concurrency. Undersized
-estimates re-open a small overshoot window of `N × (actual − estimate)`.
+reservation model can enforce a hard ceiling under concurrency. When actual
+spend exceeds the remaining room (for example undersized estimates), `commit`
+soft-caps the recorded amount to the configured limit and fires the kill-switch
+rather than allowing silent unlimited overshoot.
 
 ## Profile limits and step policy
 
@@ -205,19 +212,21 @@ limits remain enforced (`MAX_DEPTH=2`, `MAX_CHILDREN=5`).
 
 Sub-agents receive a **restricted toolkit allowlist** by default -- not the full parent
 set. Built-in defaults include file, memory, notepad, web, knowledge, links, clipboard,
-comms, a2a, task, alarm, and sub_agents. Shell, git, delegation, schedule, orchestrator,
-plugins, and world are excluded.
+comms, a2a, task, and alarm. Shell, git, delegation, schedule, orchestrator, plugins,
+world, and `sub_agents` are excluded so depth-1 children cannot spawn further by default.
+Manager hard limits (`MAX_DEPTH=2`, `MAX_CHILDREN=5`) still apply if nesting is re-enabled.
 
 Override in `.hive/config.yaml`:
 
 ```yaml
 tools:
-  sub_agent_toolkits: ["file", "notepad"]  # custom allowlist; omit sub_agents to block further spawning
+  sub_agent_toolkits: ["file", "notepad"]  # custom allowlist
+  # add "sub_agents" only if you want depth-1 children to spawn grandchildren
 ```
 
 When `sub_agent_toolkits` is unset (`null`), the secure built-in default applies. Setting
-it explicitly can re-enable high-risk toolkits (e.g. shell) for sub-agents -- only do so
-if you accept the privilege-multiplication risk.
+it explicitly can re-enable nesting (`sub_agents`) or high-risk toolkits (e.g. shell) for
+sub-agents -- only do so if you accept the privilege-multiplication risk.
 
 ## Cycle Phases and Guards
 
@@ -328,8 +337,9 @@ daemon.hooks.off("suffering_changed", on_suffering)
 
 ## Human-in-the-Loop Approvals
 
-Some tools should not run without a human's say-so. Enable approvals in
-`.hive/config.yaml` and mark which tools are gated:
+Approvals are **off by default**. Some tools should not run without a human's
+say-so. Enable approvals in `.hive/config.yaml` (or run
+`hive config --apply-secure`) and mark which tools are gated:
 
 ```yaml
 approval:
@@ -361,9 +371,10 @@ that sits unresolved too long.
 
 ## Guardrails
 
-Guardrails inspect content around the model -- a **pre-hook** on the task input and a
-**post-hook** on the final output (the model-I/O analog of lifecycle hooks). Enable
-them in `.hive/config.yaml`:
+Guardrails are **off by default**. They inspect content around the model -- a
+**pre-hook** on the task input and a **post-hook** on the final output (the
+model-I/O analog of lifecycle hooks). Enable them in `.hive/config.yaml` (or
+run `hive config --apply-secure` for the package-shipped production template):
 
 ```yaml
 guardrails:
@@ -489,6 +500,8 @@ diff = mgr.diff(checkpoint_a, checkpoint_b)
 ```
 
 A checkpoint captures: suffering state, active goals, agent identity, world state (balance, job, skills), and persona snapshot.
+
+**Resume restore scope:** on daemon restart (non-`fresh`), `resume_agents` applies the newest checkpoint's suffering and persona snapshots. Identity is restored from the checkpoint only when the on-disk identity file is missing. World economy state stays in `world_state.json` (not overwritten from the checkpoint -- job-holder invariants). Active goals resume from the SQLite store under `preserve_active_goals_on_restart` (checkpoint `goals_snapshot` is for audit/diff, not re-injection).
 
 ## Benchmarking
 

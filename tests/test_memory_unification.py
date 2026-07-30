@@ -95,6 +95,12 @@ class TestMemoryToolkitUnified:
 
 
 class TestLegacyJsonMigration:
+    def test_rejects_path_traversal_agent_id(self, hive_dir: Path) -> None:
+        with pytest.raises(ValueError, match="Invalid agent ID"):
+            legacy_json_path(hive_dir, "../escape")
+        with pytest.raises(ValueError, match="Invalid agent ID"):
+            migration_marker_path(hive_dir, "foo/bar")
+
     @pytest.mark.asyncio
     async def test_migrates_once(self, hive_dir: Path) -> None:
         legacy_dir = hive_dir / "agent_memory"

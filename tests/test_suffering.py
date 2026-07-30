@@ -97,6 +97,65 @@ def test_crisis_detection():
     assert s.in_crisis
 
 
+def _state_at_load(load: float) -> SufferingState:
+    s = SufferingState(agent_id="test")
+    s.add_stressor(StressorType.FUTILITY, "stuck", "cond", load)
+    return s
+
+
+def test_crisis_hysteresis_enters_at_crisis_threshold():
+    s = _state_at_load(0.90)
+    assert s.in_crisis
+
+
+def test_crisis_hysteresis_does_not_enter_below_crisis_threshold():
+    s = _state_at_load(0.89)
+    assert not s.in_crisis
+
+
+def test_crisis_hysteresis_latches_until_below_dominant():
+    s = _state_at_load(0.85)
+    s.crisis_active = True
+    assert s.in_crisis
+    s.active[0].severity = 0.74
+    assert not s.in_crisis
+
+
+def test_crisis_hysteresis_prevents_oscillation_resets():
+    s = SufferingState(agent_id="test")
+    s.add_stressor(StressorType.FUTILITY, "stuck", "cond", 0.92)
+    s.advance_crisis_cycle()
+    assert s.in_crisis
+    assert s.crisis_cycles == 1
+    s.active[0].severity = 0.85
+    s.advance_crisis_cycle()
+    assert s.in_crisis
+    assert s.crisis_cycles == 2
+
+
+def test_crisis_reset_uses_configured_count():
+    from hive.config import HiveConfig, set_config
+
+    set_config(HiveConfig(suffering={"crisis_reset_after": 2}))
+    s = SufferingState(agent_id="test")
+    s.add_stressor(StressorType.FUTILITY, "stuck", "cond", 0.95)
+    s.advance_crisis_cycle()
+    assert len(s.active) == 1
+    s.advance_crisis_cycle()
+    assert len(s.active) == 0
+    assert s.history[-1].resolution_note == "force_reset: 2+ consecutive crisis cycles"
+
+
+def test_force_reset_clears_crisis_latch():
+    s = SufferingState(agent_id="test")
+    s.add_stressor(StressorType.FUTILITY, "stuck", "cond", 0.95)
+    s.crisis_active = True
+    s.crisis_cycles = 2
+    s.force_reset("manual")
+    assert not s.crisis_active
+    assert s.crisis_cycles == 0
+
+
 def test_assess_fires_repeated_failure():
     s = SufferingState(agent_id="test")
     assess_conditions(s, recent_completed=0, recent_failed=5, total_steps=1)

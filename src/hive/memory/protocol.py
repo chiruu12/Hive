@@ -199,8 +199,10 @@ class StoreProtocol(Protocol):
         """Update ``last_active`` timestamp."""
         ...
 
-    async def resolve_session(self, user_id: str, session_key: str) -> dict[str, Any] | None:
-        """Find a session by user_id + session_key."""
+    async def resolve_session(
+        self, user_id: str, session_key: str, agent_id: str
+    ) -> dict[str, Any] | None:
+        """Find a session by user_id + session_key + agent_id."""
         ...
 
     async def list_sessions(
@@ -328,8 +330,8 @@ class StoreProtocol(Protocol):
         """Return all unfired alarms."""
         ...
 
-    async def cancel_alarm(self, alarm_id: str) -> bool:
-        """Cancel an alarm."""
+    async def cancel_alarm(self, alarm_id: str, agent_id: str) -> bool:
+        """Cancel a pending alarm owned by ``agent_id``. Returns True if deleted."""
         ...
 
     # ------------------------------------------------------------------

@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -13,6 +11,7 @@ from hive.agents.state import AgentStatus
 from hive.agents.suffering import SufferingState
 from hive.config import get_config
 from hive.daemon.agent_context import AgentContextCache
+from hive.daemon.pidfile import matches_daemon_pid, read_daemon_pid, write_daemon_pid
 from hive.tools.alarms import fire_notification
 
 if TYPE_CHECKING:
@@ -37,12 +36,13 @@ def check_no_live_daemon(hive_dir: Path) -> None:
     lockfile = hive_dir / "daemon.pid"
     if not lockfile.exists():
         return
-    try:
-        old_pid = int(lockfile.read_text().strip())
-        os.kill(old_pid, 0)
-        raise DaemonAlreadyRunningError(old_pid, lockfile)
-    except (ValueError, ProcessLookupError, PermissionError):
+    record = read_daemon_pid(lockfile)
+    if record is None:
         lockfile.unlink(missing_ok=True)
+        return
+    if matches_daemon_pid(record):
+        raise DaemonAlreadyRunningError(record.pid, lockfile)
+    lockfile.unlink(missing_ok=True)
 
 
 class RunLifecycle:
@@ -60,31 +60,13 @@ class RunLifecycle:
         """
         lockfile = self._d._hive_dir / "daemon.pid"
         if lockfile.exists():
-            try:
-                old_pid = int(lockfile.read_text().strip())
-                # Check if the old process is still alive
-                os.kill(old_pid, 0)
-                raise DaemonAlreadyRunningError(old_pid, lockfile)
-            except DaemonAlreadyRunningError:
-                raise
-            except (ValueError, ProcessLookupError, PermissionError):
-                # Old process is dead or PID is invalid — safe to proceed
-                lockfile.unlink(missing_ok=True)
+            record = read_daemon_pid(lockfile)
+            if record is not None and matches_daemon_pid(record):
+                raise DaemonAlreadyRunningError(record.pid, lockfile)
+            # Dead, invalid, or recycled PID — safe to replace the lockfile.
+            lockfile.unlink(missing_ok=True)
 
-        # Atomic PID file write: write to a temp file in the same directory
-        # then rename (atomic on POSIX). Prevents two daemons starting
-        # simultaneously from both passing the liveness check and writing.
-        fd, tmp_path = tempfile.mkstemp(dir=str(self._d._hive_dir), suffix=".pid.tmp")
-        try:
-            os.write(fd, str(os.getpid()).encode())
-            os.close(fd)
-            fd = -1  # Mark as closed
-            os.rename(tmp_path, str(lockfile))
-        except BaseException:
-            if fd >= 0:
-                os.close(fd)
-            Path(tmp_path).unlink(missing_ok=True)
-            raise
+        write_daemon_pid(lockfile)
 
         await self._d._store.initialize()
 
@@ -147,7 +129,15 @@ class RunLifecycle:
             await asyncio.sleep(15)
 
     async def resume_agents(self) -> None:
-        """Resume agents from a previous run, restoring suffering from checkpoints."""
+        """Resume agents from a previous run.
+
+        Restores suffering + persona from the newest checkpoint. Identity is
+        restored only when the on-disk identity file is missing (live identity
+        / world_state.json / goal rows are the source of truth otherwise --
+        see daemon-mode docs).
+        """
+        from hive.agents.identity import AgentIdentity
+
         try:
             existing = await self._d._store.list_agents()
         except Exception:
@@ -204,6 +194,23 @@ class RunLifecycle:
                                 agent.agent_id,
                                 exc_info=True,
                             )
+                # Thin safe restore: only fill a missing identity file. Never
+                # overwrite a newer on-disk identity (would clobber narrative).
+                identity_snap = cps[0].identity_snapshot
+                if identity_snap and self._d._identity.load(agent.agent_id) is None:
+                    try:
+                        restored_id = AgentIdentity.model_validate(identity_snap)
+                        self._d._identity.save(restored_id)
+                        logger.info(
+                            "Restored missing identity for %s from checkpoint",
+                            agent.agent_id,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Could not restore identity for %s from checkpoint",
+                            agent.agent_id,
+                            exc_info=True,
+                        )
             if not parked:
                 active = await self._d._store.get_active_goal(agent.agent_id)
                 if active:
@@ -237,9 +244,13 @@ class RunLifecycle:
             logger.info("shutdown_phase=checkpoint")
             try:
                 agents = await self._d._store.list_agents()
-                for agent in agents:
-                    if not agent.is_alive():
-                        continue
+            except Exception as e:
+                logger.warning("Checkpoint on shutdown failed listing agents: %s", e)
+                agents = []
+            for agent in agents:
+                if not agent.is_alive():
+                    continue
+                try:
                     suffering = self._ctx.get_suffering(agent.agent_id)
                     identity = self._d._identity.load(agent.agent_id)
                     persona = self._d._personas.get(agent.agent_id)
@@ -257,11 +268,15 @@ class RunLifecycle:
                     if active and not get_config().daemon.preserve_active_goals_on_restart:
                         await self._d._store.abandon_goal(active["goal_id"])
                     logger.info("Checkpointed %s on shutdown", agent.agent_id)
-            except Exception as e:
-                logger.warning("Checkpoint on shutdown failed: %s", e)
+                except Exception as e:
+                    logger.warning(
+                        "Checkpoint on shutdown failed for %s: %s",
+                        agent.agent_id,
+                        e,
+                    )
 
             logger.info("shutdown_phase=budget")
-            self._d.persist_budget()
+            await self._d.persist_budget()
 
             # Defensive narrowing rather than asserts: this is the shutdown path, and
             # a crash here would lose life summaries (asserts also vanish under -O).

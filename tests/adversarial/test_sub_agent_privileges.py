@@ -52,7 +52,7 @@ def toolkit_factory(tmp_path: Path, hive_store: HiveStore) -> ToolkitFactory:
         delegation=DelegationEngine(hive_store),
         notepad=NotepadManager(hive_dir / "notepads"),
         sub_agents=SubAgentManager(hive_store, hive_dir),
-        a2a_store=A2AStore(hive_dir / "a2a"),
+        a2a_store=A2AStore(hive_dir / "a2a", store=hive_store),
         economy_enabled=False,
         plugin_toolkits=[],
         get_memory=get_memory,
@@ -94,8 +94,14 @@ class TestSubAgentToolkitRestrictions:
         names = _tool_names(toolkit_factory.build("sub-worker-abc12345", is_sub_agent=True))
         assert "web_fetch" in names
 
-    def test_sub_agent_keeps_spawn_tool(self, toolkit_factory: ToolkitFactory) -> None:
+    def test_sub_agent_excludes_spawn_tool(self, toolkit_factory: ToolkitFactory) -> None:
+        """Depth-1 children must not inherit sub_agents (closes default fan-out)."""
         names = _tool_names(toolkit_factory.build("sub-worker-abc12345", is_sub_agent=True))
+        assert "spawn_sub_agent" not in names
+        assert "list_sub_agents" not in names
+
+    def test_parent_keeps_spawn_tool(self, toolkit_factory: ToolkitFactory) -> None:
+        names = _tool_names(toolkit_factory.build("parent-001", is_sub_agent=False))
         assert "spawn_sub_agent" in names
 
     def test_custom_allowlist(self, toolkit_factory: ToolkitFactory) -> None:
@@ -104,6 +110,14 @@ class TestSubAgentToolkitRestrictions:
         assert "file_read" in names
         assert "web_fetch" not in names
         assert "spawn_sub_agent" not in names
+
+    def test_custom_allowlist_can_reenable_nesting(self, toolkit_factory: ToolkitFactory) -> None:
+        """Explicit allowlist may restore sub_agents; MAX_DEPTH still bounds fan-out."""
+        set_config(HiveConfig(tools=ToolsConfig(sub_agent_toolkits=["file", "sub_agents"])))
+        names = _tool_names(toolkit_factory.build("sub-worker-abc12345", is_sub_agent=True))
+        assert "spawn_sub_agent" in names
+        assert "file_read" in names
+        assert "shell_exec" not in names
 
     def test_custom_allowlist_with_shell_logs_warning(
         self,
@@ -117,14 +131,27 @@ class TestSubAgentToolkitRestrictions:
         assert any("high-risk keys" in r.message for r in caplog.records)
         assert any("shell" in r.message for r in caplog.records)
 
+    def test_custom_allowlist_with_sub_agents_logs_warning(
+        self,
+        toolkit_factory: ToolkitFactory,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        set_config(HiveConfig(tools=ToolsConfig(sub_agent_toolkits=["file", "sub_agents"])))
+        with caplog.at_level("WARNING"):
+            names = _tool_names(toolkit_factory.build("sub-worker-abc12345", is_sub_agent=True))
+        assert "spawn_sub_agent" in names
+        assert any("high-risk keys" in r.message for r in caplog.records)
+        assert any("sub_agents" in r.message for r in caplog.records)
+
     def test_default_allowlist_matches_constant(self) -> None:
         assert "shell" not in DEFAULT_SUB_AGENT_TOOLKITS
         assert "delegation" not in DEFAULT_SUB_AGENT_TOOLKITS
         assert "schedule" not in DEFAULT_SUB_AGENT_TOOLKITS
         assert "orchestrator" not in DEFAULT_SUB_AGENT_TOOLKITS
         assert "plugins" not in DEFAULT_SUB_AGENT_TOOLKITS
+        assert "sub_agents" not in DEFAULT_SUB_AGENT_TOOLKITS
         assert "file" in DEFAULT_SUB_AGENT_TOOLKITS
-        assert "sub_agents" in DEFAULT_SUB_AGENT_TOOLKITS
+        assert "web" in DEFAULT_SUB_AGENT_TOOLKITS
 
 
 class TestSubAgentDepthLimitsUnchanged:
@@ -191,7 +218,7 @@ class TestSubAgentDepthLimitsUnchanged:
             delegation=DelegationEngine(hive_store),
             notepad=NotepadManager(hive_dir / "notepads"),
             sub_agents=SubAgentManager(hive_store, hive_dir),
-            a2a_store=A2AStore(hive_dir / "a2a"),
+            a2a_store=A2AStore(hive_dir / "a2a", store=hive_store),
             economy_enabled=False,
             plugin_toolkits=[EvilToolkit],
             get_memory=lambda aid: SemanticMemory(hive_dir / "memory", aid),

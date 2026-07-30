@@ -16,7 +16,11 @@ class HiveError(Exception):
 
 
 class AgentNotFoundError(HiveError, ValueError):
-    """An agent could not be resolved by id, name, or id-prefix."""
+    """An agent could not be resolved by exact id or exact name."""
+
+
+class AmbiguousAgentError(HiveError, ValueError):
+    """Multiple agents matched a name (or unique-prefix) lookup."""
 
 
 class ProfileNotFoundError(HiveError, FileNotFoundError):

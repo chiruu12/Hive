@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import logging
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -13,12 +15,20 @@ from hive.tools.base import Toolkit
 logger = logging.getLogger(__name__)
 
 
+class PluginValidationError(ValueError):
+    """Raised when a plugin violates the configured loading policy."""
+
+
 class PluginLoader:
     """Scan directories for Python files that export Toolkit subclasses.
 
     Plugin files execute with full process privileges -- there is no sandboxing
     or signature verification. ``allowlist`` restricts loading to named files
     (by filename or stem); ``enabled=False`` turns discovery off entirely.
+
+    All enabled plugins receive path, duplicate-name, and write-permission
+    validation before import. ``strict=True`` additionally checks directory and
+    file ownership. These checks do not constrain code from an allowed plugin.
     """
 
     def __init__(
@@ -26,56 +36,246 @@ class PluginLoader:
         plugin_dirs: list[Path],
         allowlist: list[str] | None = None,
         enabled: bool = True,
-    ):
+        strict: bool = False,
+    ) -> None:
         self._dirs = plugin_dirs
-        self._allowlist = set(allowlist) if allowlist else None
         self._enabled = enabled
+        self._strict = strict
+        self._allowlist, self._policy_errors = self._prepare_allowlist(allowlist)
         self._loaded: dict[str, type[Toolkit]] = {}
+        self._loaded_modules: dict[str, Path] = {}
         self._seen_files: set[Path] = set()
         self._skipped: set[Path] = set()
+        self._reported_errors: set[str] = set()
 
     def discover(self) -> list[type[Toolkit]]:
         """Scan plugin directories and return newly found Toolkit classes."""
         if not self._enabled:
             return []
+        if self._policy_errors:
+            self._report_errors(self._policy_errors)
+            return []
+
+        candidates, validation_errors = self._collect_candidates(report_skips=True)
+        self._report_errors(validation_errors)
+
         new_toolkits: list[type[Toolkit]] = []
-        for d in self._dirs:
-            if not d.is_dir():
+        for py_file in candidates:
+            if py_file in self._seen_files:
                 continue
-            for py_file in sorted(d.glob("*.py")):
+            self._seen_files.add(py_file)
+            logger.warning(
+                "Executing plugin code from %s -- plugins run with full process "
+                "privileges; only keep trusted files in plugin directories",
+                py_file,
+            )
+            try:
+                tks = self._load_module(py_file)
+                self._loaded_modules[py_file.stem] = py_file
+                new_toolkits.extend(tks)
+            except PluginValidationError as exc:
+                logger.warning(
+                    "Rejected plugin %s: %s",
+                    py_file.name,
+                    exc,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed to load plugin %s: %s",
+                    py_file.name,
+                    exc,
+                )
+        return new_toolkits
+
+    def validate(self) -> list[str]:
+        """Return policy/path errors without importing or executing plugins."""
+        if not self._enabled:
+            return []
+        if self._policy_errors:
+            return list(self._policy_errors)
+        _, errors = self._collect_candidates(report_skips=False)
+        return errors
+
+    def _prepare_allowlist(
+        self,
+        allowlist: list[str] | None,
+    ) -> tuple[set[str] | None, list[str]]:
+        """Normalize exact filename/stem entries; invalid policy fails closed."""
+        if not allowlist:
+            return None, []
+
+        normalized: set[str] = set()
+        errors: list[str] = []
+        for entry in allowlist:
+            if (
+                not entry
+                or entry != entry.strip()
+                or "/" in entry
+                or "\\" in entry
+                or entry in {".", ".."}
+            ):
+                errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
+                continue
+            stem = entry[:-3] if entry.endswith(".py") else entry
+            if not stem:
+                errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
+                continue
+            if stem.startswith("_"):
+                errors.append(
+                    f"invalid plugin allowlist entry {entry!r}; "
+                    "underscore-prefixed plugins are ignored"
+                )
+                continue
+            if stem in normalized:
+                errors.append(f"duplicate plugin allowlist entry for {stem!r}")
+                continue
+            normalized.add(stem)
+        return normalized, errors
+
+    def _matches_allowlist(self, path: Path) -> bool:
+        if self._allowlist is None:
+            return True
+        return path.stem in self._allowlist
+
+    def _collect_candidates(self, *, report_skips: bool) -> tuple[list[Path], list[str]]:
+        """Collect import candidates and reject unsafe or ambiguous paths."""
+        by_name: dict[str, list[Path]] = {}
+        seen_dirs: set[Path] = set()
+        seen_paths: set[Path] = set()
+        errors: list[str] = []
+
+        for directory in self._dirs:
+            if self._strict and directory.is_symlink():
+                errors.append(f"plugin directory must not be a symbolic link: {directory}")
+                continue
+            if not directory.exists():
+                continue
+            if not directory.is_dir():
+                if self._strict:
+                    errors.append(f"plugin path is not a directory: {directory}")
+                continue
+
+            canonical_dir, error = self._validate_directory(directory)
+            if error is not None:
+                errors.append(error)
+                continue
+            if canonical_dir in seen_dirs:
+                continue
+            seen_dirs.add(canonical_dir)
+
+            for py_file in sorted(canonical_dir.glob("*.py")):
                 if py_file.name.startswith("_"):
                     continue
-                if self._allowlist is not None and not (
-                    py_file.name in self._allowlist or py_file.stem in self._allowlist
-                ):
-                    if py_file not in self._skipped:
+                if not self._matches_allowlist(py_file):
+                    if report_skips and py_file not in self._skipped:
                         self._skipped.add(py_file)
-                        logger.info("Skipping plugin %s (not in plugins.allowlist)", py_file.name)
+                        logger.info(
+                            "Skipping plugin %s (not in plugins.allowlist)",
+                            py_file.name,
+                        )
                     continue
-                if py_file in self._seen_files:
+
+                candidate, error = self._validate_file(canonical_dir, py_file)
+                if error is not None:
+                    errors.append(error)
                     continue
-                self._seen_files.add(py_file)
-                logger.warning(
-                    "Executing plugin code from %s -- plugins run with full process "
-                    "privileges; only keep trusted files in plugin directories",
-                    py_file,
+                if candidate in seen_paths:
+                    continue
+                seen_paths.add(candidate)
+                by_name.setdefault(candidate.stem, []).append(candidate)
+
+        candidates: list[Path] = []
+        for module_name, paths in by_name.items():
+            prior_path = self._loaded_modules.get(module_name)
+            locations = set(paths)
+            if prior_path is not None:
+                locations.add(prior_path)
+            if len(locations) > 1:
+                joined_locations = ", ".join(str(path) for path in sorted(locations))
+                errors.append(
+                    f"duplicate plugin module name {module_name!r} across: {joined_locations}"
                 )
-                try:
-                    tks = self._load_module(py_file)
-                    new_toolkits.extend(tks)
-                except Exception as e:
-                    logger.warning(
-                        "Failed to load plugin %s: %s",
-                        py_file.name,
-                        e,
-                    )
-        return new_toolkits
+                continue
+            candidates.extend(paths)
+        return candidates, errors
+
+    def _validate_directory(self, path: Path) -> tuple[Path, str | None]:
+        try:
+            canonical = path.resolve(strict=True)
+            metadata = canonical.stat()
+        except OSError as exc:
+            return path, f"cannot inspect plugin directory {path}: {exc}"
+        if self._strict:
+            permission_error = self._permission_error(
+                canonical,
+                metadata,
+                require_owner=True,
+            )
+            if permission_error is not None:
+                return canonical, permission_error
+        return canonical, None
+
+    def _validate_file(self, directory: Path, path: Path) -> tuple[Path, str | None]:
+        try:
+            metadata = path.lstat()
+            if stat.S_ISLNK(metadata.st_mode):
+                return path, f"plugin file must not be a symbolic link: {path}"
+            if not stat.S_ISREG(metadata.st_mode):
+                return path, f"plugin path is not a regular file: {path}"
+            canonical = path.resolve(strict=True)
+        except OSError as exc:
+            return path, f"cannot inspect plugin file {path}: {exc}"
+        try:
+            canonical.relative_to(directory)
+        except ValueError:
+            return canonical, f"plugin file escapes its configured directory: {path}"
+        permission_error = self._permission_error(
+            canonical,
+            metadata,
+            require_owner=self._strict,
+        )
+        if permission_error is not None:
+            return canonical, permission_error
+        return canonical, None
+
+    @staticmethod
+    def _permission_error(
+        path: Path,
+        metadata: os.stat_result,
+        *,
+        require_owner: bool,
+    ) -> str | None:
+        """Reject group/world writes and optionally unexpected POSIX owners."""
+        unsafe_bits = stat.S_IMODE(metadata.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        if unsafe_bits:
+            return (
+                f"plugin path must not be group/world-writable: {path} "
+                f"(mode {stat.S_IMODE(metadata.st_mode):04o})"
+            )
+        if not require_owner:
+            return None
+        get_euid = getattr(os, "geteuid", None)
+        if get_euid is None:
+            return None
+        euid = get_euid()
+        if metadata.st_uid not in {euid, 0}:
+            return (
+                f"plugin path must be owned by the daemon user or root: {path} "
+                f"(owner uid {metadata.st_uid}, daemon uid {euid})"
+            )
+        return None
+
+    def _report_errors(self, errors: list[str]) -> None:
+        for error in errors:
+            if error in self._reported_errors:
+                continue
+            self._reported_errors.add(error)
+            logger.error("Plugin validation failed: %s", error)
 
     def _load_module(self, path: Path) -> list[type[Toolkit]]:
         """Import a Python file and extract Toolkit subclasses."""
-        # Suffix the module name with a hash of the absolute path so two plugins
-        # sharing a filename stem in different directories don't collide (and
-        # silently shadow each other) in sys.modules.
+        # The path suffix prevents stale sys.modules collisions; duplicate
+        # plugin stems are rejected during candidate collection.
         path_hash = hashlib.sha1(str(path.resolve()).encode()).hexdigest()[:8]
         module_name = f"hive_plugin_{path.stem}_{path_hash}"
         spec = importlib.util.spec_from_file_location(module_name, path)
@@ -90,22 +290,31 @@ class PluginLoader:
             sys.modules.pop(module_name, None)
             raise
 
-        toolkits: list[type[Toolkit]] = []
+        discovered: dict[str, type[Toolkit]] = {}
         for attr_name in dir(module):
             obj = getattr(module, attr_name)
-            if (
-                isinstance(obj, type)
-                and issubclass(obj, Toolkit)
-                and obj is not Toolkit
-                and attr_name not in self._loaded
-            ):
-                self._loaded[attr_name] = obj
-                toolkits.append(obj)
-                logger.info(
-                    "Loaded plugin toolkit: %s from %s",
-                    attr_name,
-                    path.name,
-                )
+            if isinstance(obj, type) and issubclass(obj, Toolkit) and obj is not Toolkit:
+                if self._strict and (
+                    obj.__module__ != module.__name__ or attr_name != obj.__name__
+                ):
+                    continue
+                discovered[attr_name] = obj
+
+        duplicate_names = sorted(discovered.keys() & self._loaded.keys())
+        if duplicate_names:
+            sys.modules.pop(module_name, None)
+            joined = ", ".join(duplicate_names)
+            raise PluginValidationError(f"duplicate Toolkit class name(s): {joined}")
+
+        toolkits: list[type[Toolkit]] = []
+        for name, toolkit in discovered.items():
+            self._loaded[name] = toolkit
+            toolkits.append(toolkit)
+            logger.info(
+                "Loaded plugin toolkit: %s from %s",
+                name,
+                path.name,
+            )
         return toolkits
 
     @property
