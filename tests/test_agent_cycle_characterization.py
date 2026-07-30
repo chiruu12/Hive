@@ -131,6 +131,64 @@ class TestAgentCyclePhaseOrder:
             "enter:cleanup",
         ]
         assert "enter:goal_pursuit" not in enters
+        exits = [e for e in phase_log if e.startswith("exit:")]
+        assert exits == [
+            "exit:approval_gate",
+            "exit:suffering_escalation",
+            "exit:context_assembly",
+            "exit:goal_generation",
+            "exit:cleanup",
+        ]
+        for phase in CyclePhase:
+            assert phase_log.count(f"enter:{phase.value}") == phase_log.count(
+                f"exit:{phase.value}"
+            ), f"{phase.value}: enter/exit count mismatch in {phase_log}"
+
+    @pytest.mark.asyncio
+    async def test_exception_path_phase_enter_exit_counts_match(self, hive_dir: Path) -> None:
+        """Injected exception mid-pursuit: every phase_enter still gets a phase_exit."""
+        from hive.daemon.loop import HiveDaemon
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store)
+        await store.save_goal("goal-exc-count", agent.agent_id, "boom work")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        counts: dict[str, dict[str, int]] = {}
+
+        async def on_phase_enter(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                counts.setdefault(phase.value, {"enter": 0, "exit": 0})["enter"] += 1
+
+        async def on_phase_exit(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                counts.setdefault(phase.value, {"enter": 0, "exit": 0})["exit"] += 1
+
+        daemon.hooks.on("phase_enter", on_phase_enter)
+        daemon.hooks.on("phase_exit", on_phase_exit)
+
+        async def _boom(self: Any, *a: Any, **k: Any) -> Any:
+            raise RuntimeError("injected pursuit failure")
+
+        with (
+            patch(
+                "hive.daemon.agent_cycle_phases.DaemonAgentAdapter.pursue_goal",
+                _boom,
+            ),
+            patch(
+                "hive.daemon.loop.create_runtime_provider",
+                side_effect=_mock_provider,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="injected pursuit failure"):
+                await daemon._run_agent_cycle(agent)
+
+        assert counts.get("goal_pursuit") == {"enter": 1, "exit": 1}
+        for phase, c in counts.items():
+            assert c["enter"] == c["exit"], f"{phase}: enter={c['enter']} exit={c['exit']}"
 
     @pytest.mark.asyncio
     async def test_guard_block_emits_no_later_phases(self, hive_dir: Path) -> None:
@@ -311,6 +369,20 @@ class TestAgentCycleTimeoutBranch:
         cfg.save(hive_dir)
 
         daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        phase_counts: dict[str, dict[str, int]] = {}
+
+        async def on_phase_enter(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                phase_counts.setdefault(phase.value, {"enter": 0, "exit": 0})["enter"] += 1
+
+        async def on_phase_exit(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                phase_counts.setdefault(phase.value, {"enter": 0, "exit": 0})["exit"] += 1
+
+        daemon.hooks.on("phase_enter", on_phase_enter)
+        daemon.hooks.on("phase_exit", on_phase_exit)
 
         async def _park_outcome(self: Any, *a: Any, **k: Any) -> GoalOutcome:
             await store.create_approval(
@@ -347,6 +419,10 @@ class TestAgentCycleTimeoutBranch:
         assert updated.status == AgentStatus.WAITING
         assert len(await store.get_pending_approvals(agent.agent_id)) == 1
         assert await store.get_active_goal(agent.agent_id) is not None
+        # CancelledError mid-phase must still pair every phase_exit.
+        assert phase_counts.get("goal_pursuit") == {"enter": 1, "exit": 1}
+        for phase, c in phase_counts.items():
+            assert c["enter"] == c["exit"], f"{phase}: enter={c['enter']} exit={c['exit']}"
 
 
 class TestGoalGenerationOutputBlock:
