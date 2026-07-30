@@ -2,6 +2,38 @@
 
 Complete reference for all `hive` CLI commands.
 
+## Machine-Readable Output (`--json`)
+
+Scripting-oriented commands accept a `--json` flag that prints a single JSON
+document to stdout with no Rich markup, so the output is safe to pipe into
+`jq` or `json.loads`:
+
+- `hive status --json` -- agents, daemon PID/state, budget snapshot
+- `hive doctor --json` -- health check results
+- `hive budget --json` -- spend summary
+- `hive config --json` -- persisted/effective/live config views (secrets redacted)
+- `hive runs --json` -- run history
+- `hive approvals --json` -- pending approvals
+
+The default (no `--json`) output is unchanged and stays human-readable.
+
+| Exit code | Meaning |
+|-----------|---------|
+| `0` | Success / healthy |
+| `1` | Error / unhealthy (bad config, failing checks, exceeded budget, missing hive) |
+| `2` | Action needed (restart required, approvals pending, doctor warnings) |
+
+On failure the command prints an error document to **stderr** and stdout
+stays empty:
+
+```json
+{"error": "Run `hive init` first.", "exit_code": 1}
+```
+
+Credential-looking values (keys such as `api_key`, `auth_token`,
+`password`, `secret`) are replaced with `"***redacted***"` in every `--json`
+payload. Numeric budgets/counts like `budget_tokens` are never redacted.
+
 ## Initialization & Lifecycle
 
 ### `hive init`
@@ -147,6 +179,33 @@ hive daemon resume     # clear daemon-wide freeze
 
 Show all agents with their roles, models, status, and active goals.
 
+```bash
+hive status --json
+```
+
+`--json` emits the agent list plus daemon PID state and the ledger budget
+snapshot. Exits `0` on success, `1` when no hive is initialized.
+
+```json
+{
+  "agents": [
+    {
+      "agent_id": "a1b2c3d4-...",
+      "name": "coder",
+      "role": "Test agent",
+      "model": "claude-haiku-4-5",
+      "status": "idle",
+      "goal": null,
+      "spawned_by": null,
+      "spawned_at": "2026-07-31T09:00:00",
+      "cycles_lived": 12
+    }
+  ],
+  "daemon": {"running": true, "pid": 4242, "paused": false, "stale_pid_file": false},
+  "budget": {"spent_usd": 0.012, "exceeded": false, "...": "..."}
+}
+```
+
 ### `hive watch`
 
 Live TUI dashboard with real-time updates.
@@ -174,6 +233,24 @@ unlimited, budget persistence is disabled while limits are set,
 `server.api_key` is still a placeholder. Run `hive config --apply-secure`; use
 `hive config --secure-template` to print the copyable package path.
 
+```bash
+hive doctor --json
+```
+
+`--json` emits a `checks` array (`name`, `status`, `message`, `fix` per
+check) plus a `summary` of counts. Exit codes: `0` all ok, `1` any `fail`,
+`2` warnings only.
+
+```json
+{
+  "checks": [
+    {"name": "Python version", "status": "ok", "message": "3.12.3", "fix": ""},
+    {"name": "Server API key", "status": "warn", "message": "...", "fix": "Set HIVE_API_KEY"}
+  ],
+  "summary": {"ok": 9, "warn": 1, "fail": 0, "total": 10}
+}
+```
+
 ### `hive budget`
 
 Show the daemon-level cost budget: USD and token spend against the configured
@@ -183,6 +260,29 @@ in-process REST daemon when available and otherwise reads the standalone
 
 ```bash
 hive budget
+hive budget --json
+```
+
+`--json` emits the same fields as `GET /budget` plus a `source` field
+(`rest` or `standalone`). Exits `1` when the budget is exceeded or no data
+source is available, `0` otherwise.
+
+```json
+{
+  "budget_usd": 5.0,
+  "budget_tokens": 1000,
+  "spent_usd": 1.25,
+  "spent_tokens": 200,
+  "reserved_usd": 0.0,
+  "reserved_tokens": 0,
+  "remaining_usd": 3.75,
+  "remaining_tokens": 800,
+  "exceeded": false,
+  "unlimited": false,
+  "mode": "reserve",
+  "status": "limited",
+  "source": "standalone"
+}
 ```
 
 ## History & Inspection
@@ -190,6 +290,28 @@ hive budget
 ### `hive runs`
 
 List all recorded runs with summary stats (agents, cycles, duration).
+
+```bash
+hive runs --json
+```
+
+`--json` always exits `0` and emits a `runs` array (empty when nothing has
+been recorded yet):
+
+```json
+{
+  "runs": [
+    {
+      "run_id": "run-20260731-090000",
+      "started_at": "2026-07-31T09:00:00+00:00",
+      "heartbeat": 10,
+      "profiles": ["coder"],
+      "agents_spawned": ["a1b2c3d4-..."],
+      "agent_count": 1
+    }
+  ]
+}
+```
 
 ### `hive inspect`
 
@@ -293,6 +415,24 @@ hive config daemon.heartbeat 30      # set a value
 hive config --secure-template        # print copyable installed template path
 hive config --apply-secure           # merge production template
 hive config --validate               # validate effective config
+```
+
+Every view also accepts `--json`. Plain `hive config --json` emits all truth
+views at once (`persisted`, `effective`, `live`, `live_source`,
+`restart_required_fields`, `pending_restart_fields`, `profiles`);
+`--persisted --json` / `--effective --json` emit a single
+`{"view", "config", "restart_required_fields", "profiles"}` document;
+`--live --json` relays the REST views. Key reads emit
+`{"key", "value", "view"}`, sets emit `{"set", "value", "restart_required",
+"message"}`, and `--validate --json` emits `{"valid", "warnings"}`. Secret
+values (`server.api_key` and similar) are redacted. Note the CLI is a
+separate process, so `live` is `null` in plain `--json` output -- use
+`--live --json` for the REST snapshot.
+
+```bash
+hive config --json                   # all views, secrets redacted
+hive config --effective --json       # one view
+hive config daemon.heartbeat --json  # {"key": "daemon.heartbeat", "value": 10, "view": "persisted"}
 ```
 
 | Exit code | Meaning |
@@ -439,6 +579,28 @@ List all pending tool approvals across agents.
 
 ```bash
 hive approvals
+hive approvals --json
+```
+
+`--json` exits `2` (action needed) when any approval is pending, `0` when the
+queue is clear. Parsed tool arguments are included with secrets redacted:
+
+```json
+{
+  "pending": [
+    {
+      "approval_id": "ap-1a2b3c",
+      "agent_id": "a1b2c3d4-...",
+      "tool_name": "shell",
+      "arguments": {"command": "deploy --prod"},
+      "created_at": "2026-07-31T09:00:00+00:00",
+      "session_id": null,
+      "goal_id": null,
+      "cycle_created": 3
+    }
+  ],
+  "count": 1
+}
 ```
 
 ### `hive approve` / `hive deny`

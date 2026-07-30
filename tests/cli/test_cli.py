@@ -7,9 +7,12 @@ chat) are out of scope here.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import pytest
+from click.testing import Result
 from typer.testing import CliRunner
 
 from hive.cli.main import app
@@ -284,7 +287,9 @@ class TestBudgetStandalone:
         assert data["spent_usd"] == 0.0
         assert data["spent_tokens"] == 0
 
-    def test_budget_status_falls_back_on_non_200(self, in_tmp_cwd: Path, monkeypatch) -> None:
+    def test_budget_status_falls_back_on_non_200(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """503 from serve-without-daemon falls through to ledger snapshot."""
         _init(in_tmp_cwd)
         config = in_tmp_cwd / ".hive" / "config.yaml"
@@ -642,3 +647,397 @@ class TestCreateCliSttProvider:
         sentinel = object()
         monkeypatch.setattr("hive.stt.create_stt_provider", lambda name=None: sentinel)
         assert cli_main._create_cli_stt_provider("groq") is sentinel
+
+
+def _json_stdout(result: Result) -> Any:
+    """Parse the raw stdout stream as JSON -- fails if any Rich markup leaked.
+
+    Uses ``result.stdout`` rather than ``result.output`` (click 8.2+ mixes
+    stderr into ``output``), so a pass proves the stdout contract is clean.
+    """
+    return json.loads(result.stdout)
+
+
+def _json_stderr(result: Result) -> Any:
+    return json.loads(result.stderr)
+
+
+class TestJsonioHelpers:
+    def test_emit_json_prints_single_document(self, capsys: pytest.CaptureFixture[str]) -> None:
+        from hive.cli.jsonio import emit_json
+
+        emit_json({"a": 1, "b": ["x", 2], "c": None})
+        captured = capsys.readouterr()
+        assert json.loads(captured.out) == {"a": 1, "b": ["x", 2], "c": None}
+        assert "\x1b[" not in captured.out
+        assert captured.err == ""
+
+    def test_emit_error_writes_stderr_and_exits(self, capsys: pytest.CaptureFixture[str]) -> None:
+        import typer
+
+        from hive.cli.jsonio import emit_error
+
+        with pytest.raises(typer.Exit) as exc_info:
+            emit_error("boom", 2)
+        assert exc_info.value.exit_code == 2
+        captured = capsys.readouterr()
+        assert json.loads(captured.err) == {"error": "boom", "exit_code": 2}
+        assert captured.out == ""
+
+    def test_emit_error_default_exit_code_is_1(self) -> None:
+        import typer
+
+        from hive.cli.jsonio import emit_error
+
+        with pytest.raises(typer.Exit) as exc_info:
+            emit_error("nope")
+        assert exc_info.value.exit_code == 1
+
+    def test_redact_secrets_masks_credentials_not_counts(self) -> None:
+        from hive.cli.jsonio import REDACTED, redact_secrets
+
+        data = {
+            "server": {"api_key": "sk-secret", "port": 8000},
+            "daemon": {"budget_tokens": 1000, "spent_tokens": 5},
+            "tools": [{"auth_token": "tok-abc", "name": "shell"}],
+            "empty_key": "",
+        }
+        out = redact_secrets(data)
+        assert out["server"]["api_key"] == REDACTED
+        assert out["server"]["port"] == 8000
+        assert out["daemon"]["budget_tokens"] == 1000
+        assert out["daemon"]["spent_tokens"] == 5
+        assert out["tools"][0]["auth_token"] == REDACTED
+        assert out["tools"][0]["name"] == "shell"
+        # Empty values stay empty so scripts can tell "unset" from "redacted".
+        assert out["empty_key"] == ""
+        assert "sk-secret" not in repr(out)
+        assert "tok-abc" not in repr(out)
+
+
+class TestStatusJson:
+    def test_requires_init(self, in_tmp_cwd: Path) -> None:
+        result = runner.invoke(app, ["status", "--json"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        err = _json_stderr(result)
+        assert err["exit_code"] == 1
+        assert "init" in err["error"].lower()
+
+    def test_empty_hive(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["status", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["agents"] == []
+        assert data["daemon"]["running"] is False
+        assert data["daemon"]["pid"] is None
+        assert data["daemon"]["paused"] is False
+        assert data["budget"]["spent_usd"] == 0.0
+        assert "exceeded" in data["budget"]
+
+    def test_lists_spawned_agent(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        _write_profile(in_tmp_cwd, "coder")
+        assert runner.invoke(app, ["spawn", "coder"]).exit_code == 0
+        result = runner.invoke(app, ["status", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert len(data["agents"]) == 1
+        agent = data["agents"][0]
+        assert agent["name"] == "coder"
+        assert agent["model"] == "claude-haiku-4-5"
+        assert agent["status"] == "idle"
+        assert agent["goal"] is None
+        assert agent["agent_id"]
+
+
+class TestDoctorJson:
+    def test_fail_exits_1_with_check_array(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        (in_tmp_cwd / ".hive" / "daemon.pid").write_text("99999999")
+        result = runner.invoke(app, ["doctor", "--json"])
+        assert result.exit_code == 1
+        data = _json_stdout(result)
+        assert isinstance(data["checks"], list) and data["checks"]
+        for check in data["checks"]:
+            assert set(check) == {"name", "status", "message", "fix"}
+            assert check["status"] in {"ok", "warn", "fail"}
+        assert data["summary"]["fail"] >= 1
+        assert data["summary"]["total"] == len(data["checks"])
+
+    def test_output_is_always_parseable(self, in_tmp_cwd: Path) -> None:
+        result = runner.invoke(app, ["doctor", "--json"])
+        assert result.exit_code in (0, 1, 2)
+        data = _json_stdout(result)
+        summary = data["summary"]
+        assert summary["ok"] + summary["warn"] + summary["fail"] == summary["total"]
+
+
+class TestBudgetJson:
+    def _write_ledger(self, cwd: Path, spent_usd: float = 1.25, spent_tokens: int = 200) -> None:
+        (cwd / ".hive" / "config.yaml").write_text(
+            "daemon:\n  budget_persist: true\n  budget_usd: 5.0\n  budget_tokens: 1000\n"
+        )
+        (cwd / ".hive" / "budget.json").write_text(
+            f'{{"spent_usd": {spent_usd}, "spent_tokens": {spent_tokens}}}\n'
+        )
+
+    def test_ledger_snapshot(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        self._write_ledger(in_tmp_cwd)
+        result = runner.invoke(app, ["budget", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["spent_usd"] == 1.25
+        assert data["spent_tokens"] == 200
+        assert data["budget_usd"] == 5.0
+        assert data["budget_tokens"] == 1000
+        assert data["exceeded"] is False
+        assert data["source"] == "standalone"
+
+    def test_rest_source_exceeded_exits_1(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _init(in_tmp_cwd)
+
+        class _Response:
+            status_code = 200
+
+            def json(self) -> dict[str, object]:
+                return {
+                    "budget_usd": 1.0,
+                    "budget_tokens": 100,
+                    "spent_usd": 2.0,
+                    "spent_tokens": 50,
+                    "reserved_usd": 0.0,
+                    "reserved_tokens": 0,
+                    "remaining_usd": None,
+                    "remaining_tokens": 50,
+                    "exceeded": True,
+                    "unlimited": False,
+                    "mode": "reserve",
+                    "status": "limited",
+                }
+
+        monkeypatch.setattr("httpx.get", lambda *a, **k: _Response())
+        result = runner.invoke(app, ["budget", "--json"])
+        assert result.exit_code == 1
+        data = _json_stdout(result)
+        assert data["source"] == "rest"
+        assert data["exceeded"] is True
+
+    def test_no_server_no_hive_exits_1(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import httpx
+
+        def _offline(*args: object, **kwargs: object) -> object:
+            raise httpx.ConnectError("offline")
+
+        monkeypatch.setattr("httpx.get", _offline)
+        result = runner.invoke(app, ["budget", "--json"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        err = _json_stderr(result)
+        assert "init" in err["error"].lower()
+
+
+class TestConfigJson:
+    def test_plain_json_emits_all_views(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        for field in ("persisted", "effective", "restart_required_fields", "profiles"):
+            assert field in data
+        assert "daemon" in data["persisted"]
+        assert "daemon" in data["effective"]
+
+    def test_effective_view_json(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "--effective", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["view"] == "effective"
+        assert "daemon" in data["config"]
+        assert isinstance(data["restart_required_fields"], list)
+
+    def test_persisted_view_json(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "--persisted", "--json"])
+        assert result.exit_code == 0
+        assert _json_stdout(result)["view"] == "persisted"
+
+    def test_api_key_redacted(self, in_tmp_cwd: Path) -> None:
+        from hive.cli.jsonio import REDACTED
+        from hive.config import HiveConfig
+
+        _init(in_tmp_cwd)
+        cfg = HiveConfig.load(in_tmp_cwd / ".hive")
+        cfg.server.api_key = "super-secret-key"
+        cfg.save(in_tmp_cwd / ".hive")
+
+        result = runner.invoke(app, ["config", "--json"])
+        assert result.exit_code == 0
+        assert "super-secret-key" not in result.output
+        data = _json_stdout(result)
+        assert data["persisted"]["server"]["api_key"] == REDACTED
+        assert data["effective"]["server"]["api_key"] == REDACTED
+
+    def test_key_read_json(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "daemon.heartbeat", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["key"] == "daemon.heartbeat"
+        assert data["value"] == 10
+        assert data["view"] == "persisted"
+
+    def test_secret_key_read_redacted(self, in_tmp_cwd: Path) -> None:
+        from hive.cli.jsonio import REDACTED
+        from hive.config import HiveConfig
+
+        _init(in_tmp_cwd)
+        cfg = HiveConfig.load(in_tmp_cwd / ".hive")
+        cfg.server.api_key = "super-secret-key"
+        cfg.save(in_tmp_cwd / ".hive")
+
+        result = runner.invoke(app, ["config", "server.api_key", "--json"])
+        assert result.exit_code == 0
+        assert "super-secret-key" not in result.output
+        assert _json_stdout(result)["value"] == REDACTED
+
+    def test_key_not_found_exits_1(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "nope.nope", "--json"])
+        assert result.exit_code == 1
+        assert "not found" in _json_stderr(result)["error"].lower()
+
+    def test_validate_json(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "--validate", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["valid"] is True
+        assert isinstance(data["warnings"], list)
+
+    def test_set_hot_reload_exits_0(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "daemon.heartbeat", "30", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert data["set"] == "daemon.heartbeat"
+        assert data["value"] == 30
+        assert data["restart_required"] is False
+
+    def test_set_restart_required_exits_2(
+        self,
+        in_tmp_cwd: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _init(in_tmp_cwd)
+        monkeypatch.setattr("hive.config.is_daemon_running", lambda hive_dir: True)
+        result = runner.invoke(app, ["config", "guardrails.enabled", "true", "--json"])
+        assert result.exit_code == 2
+        data = _json_stdout(result)
+        assert data["set"] == "guardrails.enabled"
+        assert data["restart_required"] is True
+
+    def test_set_invalid_value_exits_1(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["config", "daemon.heartbeat", "0", "--json"])
+        assert result.exit_code == 1
+        assert "invalid" in _json_stderr(result)["error"].lower()
+
+    def test_secure_template_json(self, in_tmp_cwd: Path) -> None:
+        result = runner.invoke(app, ["config", "--secure-template", "--json"])
+        assert result.exit_code == 0
+        path = Path(_json_stdout(result)["secure_template"])
+        assert path.name == "_secure.yaml.example"
+        assert path.is_file()
+
+
+class TestRunsJson:
+    def test_empty(self, in_tmp_cwd: Path) -> None:
+        result = runner.invoke(app, ["runs", "--json"])
+        assert result.exit_code == 0
+        assert _json_stdout(result) == {"runs": []}
+
+    def test_lists_recorded_run(self, in_tmp_cwd: Path) -> None:
+        run_dir = in_tmp_cwd / "logs" / "runs" / "run-1"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run.json").write_text(
+            json.dumps(
+                {
+                    "run_id": "run-1",
+                    "started_at": "2026-01-01T00:00:00+00:00",
+                    "heartbeat": 10,
+                    "profiles": ["coder"],
+                    "agents_spawned": ["a1", "a2"],
+                }
+            )
+        )
+        result = runner.invoke(app, ["runs", "--json"])
+        assert result.exit_code == 0
+        data = _json_stdout(result)
+        assert len(data["runs"]) == 1
+        run = data["runs"][0]
+        assert run["run_id"] == "run-1"
+        assert run["started_at"] == "2026-01-01T00:00:00+00:00"
+        assert run["heartbeat"] == 10
+        assert run["profiles"] == ["coder"]
+        assert run["agents_spawned"] == ["a1", "a2"]
+        assert run["agent_count"] == 2
+
+
+class TestApprovalsJson:
+    def test_requires_init(self, in_tmp_cwd: Path) -> None:
+        result = runner.invoke(app, ["approvals", "--json"])
+        assert result.exit_code == 1
+        assert result.stdout == ""
+        assert _json_stderr(result)["exit_code"] == 1
+
+    def test_no_pending_exits_0(self, in_tmp_cwd: Path) -> None:
+        _init(in_tmp_cwd)
+        result = runner.invoke(app, ["approvals", "--json"])
+        assert result.exit_code == 0
+        assert _json_stdout(result) == {"pending": [], "count": 0}
+
+    def test_pending_exits_2_with_redacted_arguments(self, in_tmp_cwd: Path) -> None:
+        import asyncio
+
+        from hive.cli.jsonio import REDACTED
+        from hive.memory.store import HiveStore
+
+        _init(in_tmp_cwd)
+        _write_profile(in_tmp_cwd, "coder")
+        assert runner.invoke(app, ["spawn", "coder"]).exit_code == 0
+
+        store = HiveStore(in_tmp_cwd / ".hive" / "hive.db")
+        asyncio.run(store.initialize())
+        agents = asyncio.run(store.list_agents())
+        asyncio.run(
+            store.create_approval(
+                approval_id="ap-1",
+                agent_id=agents[0].agent_id,
+                tool_name="shell",
+                arguments='{"command": "deploy --prod", "api_key": "sekret-token"}',
+                args_hash="hash",
+                cycle_created=3,
+            )
+        )
+
+        result = runner.invoke(app, ["approvals", "--json"])
+        assert result.exit_code == 2
+        assert "sekret-token" not in result.output
+        data = _json_stdout(result)
+        assert data["count"] == 1
+        entry = data["pending"][0]
+        assert entry["approval_id"] == "ap-1"
+        assert entry["agent_id"] == agents[0].agent_id
+        assert entry["tool_name"] == "shell"
+        assert entry["arguments"]["command"] == "deploy --prod"
+        assert entry["arguments"]["api_key"] == REDACTED
+        assert entry["cycle_created"] == 3
+        assert entry["created_at"]
