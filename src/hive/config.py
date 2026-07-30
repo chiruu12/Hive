@@ -297,8 +297,10 @@ class PluginsConfig(BaseModel):
     sandbox. An agent can write ``.hive/plugins/*.py`` via the file toolkit and
     the daemon hot-loads new plugin files every 10 cycles.
 
-    ``allowlist`` (filenames or stems) restricts which files load; empty means
-    all, preserving the documented drop-in workflow when plugins are enabled.
+    ``allowlist`` names which files may load (filenames or stems, optionally
+    pinned as ``name:sha256=<64 hex>`` so a swapped file is rejected). The
+    loader fails closed: ``enabled: true`` with an empty or invalid allowlist
+    loads nothing. See ``docs/plans/plugin-sandbox-design.md``.
 
     Default is ``False`` for security. Set ``enabled: true`` explicitly when
     you trust the plugin directory contents.

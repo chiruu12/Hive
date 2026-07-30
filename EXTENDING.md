@@ -364,10 +364,16 @@ write new plugin files that hot-load every 10 daemon cycles):
 ```yaml
 plugins:
   enabled: true
-  allowlist: []   # optional: restrict to named files/stems
+  allowlist:
+    - "calculator.py"                    # approve this exact file by name
+    # - "calculator:sha256=<64 hex>"     # or pin its exact bytes
 ```
 
-Once enabled, plugins are auto-discovered and loaded every 10 daemon cycles.
+The allowlist is **required** when plugins are enabled -- an empty allowlist
+fails closed and nothing loads. Entries match by filename or stem; adding
+`:sha256=<hex>` (from `sha256sum .hive/plugins/*.py`) rejects the file if its
+bytes change after you approved it. Once enabled, allowlisted plugins are
+auto-discovered and loaded every 10 daemon cycles.
 
 ```python
 # .hive/plugins/calculator.py
@@ -393,11 +399,18 @@ No registration needed — the plugin loader discovers `Toolkit` subclasses auto
 # Test
 def test_plugin_discovered():
     from hive.runtime.plugin_loader import PluginLoader
-    loader = PluginLoader([Path(".hive/plugins")])
-    toolkits = loader.load()
+    loader = PluginLoader([Path(".hive/plugins")], allowlist=["calculator"])
+    toolkits = loader.discover()
     names = [tk.__name__ for tk in toolkits]
     assert "CalculatorToolkit" in names
 ```
+
+> **Loader validation is not a sandbox.** An allowlisted plugin runs with the
+> daemon's full privileges. The allowlist and hash pins prove *which* files
+> load and that approved bytes haven't been swapped; they do not constrain
+> approved code. Only enable plugins you trust as much as the daemon itself —
+> see `docs/plans/plugin-sandbox-design.md` for the threat model and the
+> planned subprocess-isolation phase (#42).
 
 ## 9. Lightweight Agent (Server/API Pattern)
 

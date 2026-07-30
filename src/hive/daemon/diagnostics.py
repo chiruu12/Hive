@@ -237,8 +237,19 @@ def check_plugins_dir(hive_dir: Path) -> CheckResult:
                 "Plugins directory",
                 "fail",
                 "; ".join(errors),
-                fix="Set a non-empty plugins.allowlist, remove unsafe links, and "
+                fix="Set a non-empty plugins.allowlist (name or "
+                "name:sha256=<hex> per entry), remove unsafe links, and "
                 "remove group/world write permissions (chmod go-w)",
+            )
+        if not any(":sha256=" in entry.lower() for entry in config.allowlist):
+            return CheckResult(
+                "Plugins directory",
+                "warn",
+                "plugins.enabled with no sha256-pinned allowlist entries; "
+                "an approved file can be edited or swapped without detection",
+                fix="Pin entries as name:sha256=<hex> "
+                "(e.g. `sha256sum .hive/plugins/*.py`) so swapped bytes are "
+                "rejected, or accept the trust-on-first-use risk",
             )
 
     existing_dirs = [path for path in plugin_dirs if path.is_dir()]

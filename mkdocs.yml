@@ -70,6 +70,9 @@ nav:
     - Evals: guide/evals.md
     - Deployment: guide/deployment.md
     - Architecture: guide/architecture.md
+  - Security:
+    - Hardening & Security Guide: hardening-guide.md
+    - Security Audit (2026-07-22 snapshot): security-audit-2026-07-22.md
   - Extending:
     - Extension Points: extending/index.md
   - API Reference:

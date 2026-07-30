@@ -165,6 +165,41 @@ class TestExtendedChecks:
         result = check_plugins_dir(hive)
         assert result.status == "ok"
 
+    def test_plugins_dir_enabled_empty_allowlist_fails(self, tmp_path: Path) -> None:
+        hive = tmp_path / ".hive"
+        hive.mkdir()
+        (hive / "config.yaml").write_text("plugins:\n  enabled: true\n")
+        result = check_plugins_dir(hive)
+        assert result.status == "fail"
+        assert "plugins.allowlist is empty" in result.message
+        assert "allowlist" in result.fix
+
+    def test_plugins_dir_enabled_unpinned_allowlist_warns(self, tmp_path: Path) -> None:
+        hive = tmp_path / ".hive"
+        hive.mkdir()
+        (hive / "config.yaml").write_text(
+            "plugins:\n  enabled: true\n  allowlist:\n    - my_plugin\n"
+        )
+        result = check_plugins_dir(hive)
+        assert result.status == "warn"
+        assert "sha256" in result.message
+        assert "name:sha256=" in result.fix
+
+    def test_plugins_dir_enabled_pinned_allowlist_ok(self, tmp_path: Path) -> None:
+        import hashlib
+
+        hive = tmp_path / ".hive"
+        plugins = hive / "plugins"
+        plugins.mkdir(parents=True)
+        plugin = plugins / "my_plugin.py"
+        plugin.write_text("# trusted plugin\n")
+        digest = hashlib.sha256(plugin.read_bytes()).hexdigest()
+        (hive / "config.yaml").write_text(
+            f'plugins:\n  enabled: true\n  allowlist:\n    - "my_plugin:sha256={digest}"\n'
+        )
+        result = check_plugins_dir(hive)
+        assert result.status == "ok"
+
     def test_collaboration_safety_warns_when_off(self, tmp_path: Path) -> None:
         hive = tmp_path / ".hive"
         hive.mkdir()

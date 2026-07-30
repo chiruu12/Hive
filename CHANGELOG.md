@@ -39,11 +39,11 @@
   fresh session. Default 0 = never expire.
 - **Tiered shell allowlist** — the restricted shell's commands are now split
   into safe file/text utilities and dev commands (interpreters, package
-  managers, VCS, network tools). Dev commands stay enabled by default;
-  `ShellToolkit(allow_dev_commands=False)` or
-  `tools.shell_allow_dev_commands: false` confines an untrusted agent to the
-  safe tier. The docs now state plainly that with dev commands enabled the
-  workspace jail is advisory, not a security boundary.
+  managers, VCS, network tools). Dev commands are **off by default**;
+  `ShellToolkit(allow_dev_commands=True)` or
+  `tools.shell_allow_dev_commands: true` re-enables them. The docs state
+  plainly that with dev commands enabled the workspace jail is advisory,
+  not a security boundary.
 - **File toolkit size caps** — `file_read`/`file_edit` refuse files larger
   than 10 MB (checked via `stat` before reading, so a multi-GB file can no
   longer be pulled into memory) and `file_write`/`file_edit` refuse oversized

@@ -141,8 +141,8 @@ Pursuit injects identity, mood, and suffering into the **user** message. Generat
 ## Safety Defaults
 
 Hive ships with conservative defaults after the framework-hardening track
-(package still **0.6.1**; **0.7.0** is the planned release cut for the breaking
-default flips). Highlights:
+(released in **0.6.2**; **0.7.0** is the planned release cut for the remaining
+breaking default flips). Highlights:
 
 | Setting | Default | Effect |
 |---------|---------|--------|
@@ -157,7 +157,8 @@ default flips). Highlights:
 
 File and shell tools enforce workspace isolation under `.hive/workspaces/{agent_id}/`. Web and link fetches route through SSRF guards in `url_safety.py`.
 
-Full audit and migration notes: [Hardening Guide](../hardening-guide.md).
+Current posture, deferred work, and migration notes:
+[Hardening & Security Guide](../hardening-guide.md).
 
 ## Config Highlights
 

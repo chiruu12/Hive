@@ -225,7 +225,7 @@ All config lives in `.hive/config.yaml` and env vars.
 | `tools` | `file_max_write_bytes` | `int` | `10000000` | Refuse file writes larger than this |
 | `tools` | `sub_agent_toolkits` | `list[str] \| null` | `null` | Toolkit allowlist for spawned sub-agents; `null` uses the secure built-in default (excludes shell, git, delegation, schedule, orchestrator, plugins, world, and `sub_agents` so children cannot spawn further). Parent agents always get the full set. |
 | `plugins` | `enabled` | `bool` | `false` | Load plugin toolkits from `.hive/plugins/` (off by default; agents can write plugin files that hot-load with full process privileges) |
-| `plugins` | `allowlist` | `list[str]` | `[]` | Only load these plugin filenames/stems; empty = all |
+| `plugins` | `allowlist` | `list[str]` | `[]` | Only load these plugin filenames/stems (optional `name:sha256=<hex>` byte pins); required non-empty when `enabled` (fails closed) |
 | `retention` | `enabled` | `bool` | `false` | Periodically delete terminal rows (resolved approvals, fired alarms, delivered nudges, finished sessions/delegations) and deny dead agents' pending approvals |
 | `retention` | `days` | `int` | `30` | Only rows older than this are deleted |
 | `retention` | `interval_cycles` | `int` | `100` | Run the janitor every N heartbeats |

@@ -78,7 +78,7 @@ Defer to product/security decisions or separate tracks:
 | Shell flag heuristic rewrite | Security edge cases; track separately from daemon stability |
 | PostgreSQL / second `StoreProtocol` implementation | YAGNI until needed |
 | Full swarm routing implementation | Product feature, not stability |
-| Consolidating `hardening-guide.md` / `hardening-spec.md` / audit doc | Docs hygiene -- optional cleanup in plan 02 doc step |
+| ~~Consolidating `hardening-guide.md` / `hardening-spec.md` / audit doc~~ | Done (0.6.3-a): spec deleted, guide is canonical, audit marked point-in-time |
 | Flipping adversarial tests for SSRF/shell to CI-only on main | Already in full pytest |
 
 ## Optional later (after stability track)

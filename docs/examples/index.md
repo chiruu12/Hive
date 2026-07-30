@@ -33,7 +33,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | 18 | [18_alarms.py](https://github.com/chiruu12/Hive/blob/main/examples/18_alarms.py) | AlarmToolkit timed reminders (macOS notifications) |
 | 19 | [19_lightweight_server.py](https://github.com/chiruu12/Hive/blob/main/examples/19_lightweight_server.py) | Toolkits as API handlers without a daemon |
 | 20 | [20_memory_backends.py](https://github.com/chiruu12/Hive/blob/main/examples/20_memory_backends.py) | Pluggable semantic memory backends |
-| 21 | [21_production_hardening.py](https://github.com/chiruu12/Hive/blob/main/examples/21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts |
+| 21 | [21_production_hardening.py](https://github.com/chiruu12/Hive/blob/main/examples/21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts, secure config template |
 | 22 | [22_voice_agent.py](https://github.com/chiruu12/Hive/blob/main/examples/22_voice_agent.py) | Voice capture → STT → intent → agent (needs `[audio,hotkeys]`) |
 | 23 | [23_streaming_and_capabilities.py](https://github.com/chiruu12/Hive/blob/main/examples/23_streaming_and_capabilities.py) | Token streaming via `on_text`, `supports()` / `availability()` provider introspection |
 | 24 | [24_multi_agent_collaboration.py](https://github.com/chiruu12/Hive/blob/main/examples/24_multi_agent_collaboration.py) | ExchangeRunner -- round-table, pairs, freeform |

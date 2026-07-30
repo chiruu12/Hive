@@ -31,7 +31,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | 18 | [18_alarms.py](18_alarms.py) | AlarmToolkit timed reminders (macOS notifications) |
 | 19 | [19_lightweight_server.py](19_lightweight_server.py) | Toolkits as API handlers without a daemon |
 | 20 | [20_memory_backends.py](20_memory_backends.py) | Pluggable semantic memory backends |
-| 21 | [21_production_hardening.py](21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts |
+| 21 | [21_production_hardening.py](21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts, secure config template |
 | 22 | [22_voice_agent.py](22_voice_agent.py) | Voice capture → STT → intent → agent (needs `[audio,hotkeys]`) |
 | 23 | [23_streaming_and_capabilities.py](23_streaming_and_capabilities.py) | Token streaming via `on_text`, `supports()` / `availability()` provider introspection |
 | 24 | [24_multi_agent_collaboration.py](24_multi_agent_collaboration.py) | ExchangeRunner -- round-table, pairs, freeform |

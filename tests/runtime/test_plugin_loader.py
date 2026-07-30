@@ -35,7 +35,7 @@ class GreetingToolkit(Toolkit):
         return f"Hello, {name}!"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["greeting"])
         found = loader.discover()
         assert len(found) == 1
         assert found[0].__name__ == "GreetingToolkit"
@@ -53,7 +53,7 @@ class InternalToolkit(Toolkit):
         return "hidden"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["internal"])
         found = loader.discover()
         assert len(found) == 0
 
@@ -69,7 +69,7 @@ class AnotherClass:
         pass
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["helper"])
         found = loader.discover()
         assert len(found) == 0
 
@@ -82,7 +82,7 @@ class AnotherClass:
 
         _write_plugin(plugin_dir / "broken.py", "raise RuntimeError('boom')")
 
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["broken"])
         found = loader.discover()
         assert len(found) == 0
         assert "Failed to load plugin broken.py" in caplog.text
@@ -101,7 +101,7 @@ class OnceToolkit(Toolkit):
         return "pong"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["once"])
         first = loader.discover()
         second = loader.discover()
         assert len(first) == 1
@@ -120,7 +120,7 @@ class FirstToolkit(Toolkit):
         return "1"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["first", "second"])
         first = loader.discover()
         assert len(first) == 1
 
@@ -141,7 +141,7 @@ class SecondToolkit(Toolkit):
         assert loader.loaded_count == 2
 
     def test_missing_directory_is_safe(self, tmp_path: Path) -> None:
-        loader = PluginLoader([tmp_path / "nonexistent"])
+        loader = PluginLoader([tmp_path / "nonexistent"], allowlist=["any"])
         found = loader.discover()
         assert len(found) == 0
 
@@ -197,7 +197,7 @@ class WarnedToolkit(Toolkit):
         return "x"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["warned"])
         loader.discover()
         assert "Executing plugin code" in caplog.text
 
@@ -221,7 +221,7 @@ class BetaToolkit(Toolkit):
         return "b"
 """,
         )
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["multi"])
         found = loader.discover()
         assert len(found) == 2
         names = {t.__name__ for t in found}
@@ -268,7 +268,7 @@ class {class_name}(Toolkit):
         )
         directory_alias = plugin_dir / ".." / plugin_dir.name
 
-        loader = PluginLoader([directory_alias, plugin_dir])
+        loader = PluginLoader([directory_alias, plugin_dir], allowlist=["once"])
 
         assert [toolkit.__name__ for toolkit in loader.discover()] == ["OnceToolkit"]
         assert loader.loaded_count == 1
@@ -289,7 +289,7 @@ class {class_name}(Toolkit):
             self._PLUGIN.format(class_name="SecondToolkit", origin="second"),
         )
 
-        loader = PluginLoader([plugin_dir, second_dir])
+        loader = PluginLoader([plugin_dir, second_dir], allowlist=["duplicate"])
 
         assert loader.discover() == []
         assert "duplicate plugin module name 'duplicate'" in caplog.text
@@ -305,7 +305,7 @@ class {class_name}(Toolkit):
                 self._PLUGIN.format(class_name="SharedToolkit", origin=origin),
             )
 
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["a", "b"])
         found = loader.discover()
 
         assert [toolkit.__name__ for toolkit in found] == ["SharedToolkit"]
@@ -327,7 +327,7 @@ class {class_name}(Toolkit):
         except (NotImplementedError, OSError):
             pytest.skip("symbolic links are not available on this platform")
 
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["linked"])
 
         assert loader.discover() == []
         assert not marker.exists()
@@ -347,11 +347,191 @@ class {class_name}(Toolkit):
         )
         plugin.chmod(0o664)
 
-        loader = PluginLoader([plugin_dir])
+        loader = PluginLoader([plugin_dir], allowlist=["writable"])
 
         assert loader.discover() == []
         assert not marker.exists()
         assert "must not be group/world-writable" in caplog.text
+
+
+class TestFailClosedAllowlist:
+    """An enabled loader with an empty allowlist must never load anything."""
+
+    _PLUGIN = """
+from hive.tools import Toolkit, tool
+
+class ClosedToolkit(Toolkit):
+    @tool()
+    def f(self) -> str:
+        return "x"
+"""
+
+    @pytest.mark.parametrize("allowlist", [None, []])
+    def test_empty_allowlist_fails_closed_when_enabled(
+        self,
+        plugin_dir: Path,
+        allowlist: list[str] | None,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_plugin(plugin_dir / "closed.py", self._PLUGIN)
+
+        loader = PluginLoader([plugin_dir], allowlist=allowlist, enabled=True)
+
+        assert loader.discover() == []
+        assert loader.loaded_count == 0
+        errors = loader.validate()
+        assert any("plugins.allowlist is empty" in error for error in errors)
+        assert "plugins.allowlist is empty" in caplog.text
+
+    def test_empty_allowlist_is_fine_when_disabled(self, plugin_dir: Path) -> None:
+        _write_plugin(plugin_dir / "closed.py", self._PLUGIN)
+
+        loader = PluginLoader([plugin_dir], enabled=False)
+
+        assert loader.discover() == []
+        assert loader.validate() == []
+
+
+class TestHashPinnedAllowlist:
+    _PLUGIN = """
+from hive.tools import Toolkit, tool
+
+class PinnedToolkit(Toolkit):
+    @tool()
+    def f(self) -> str:
+        return "x"
+"""
+
+    @staticmethod
+    def _pin(path: Path) -> str:
+        import hashlib
+
+        return f"{path.stem}:sha256={hashlib.sha256(path.read_bytes()).hexdigest()}"
+
+    @pytest.mark.parametrize("with_suffix", [False, True])
+    def test_matching_pin_loads(self, plugin_dir: Path, with_suffix: bool) -> None:
+        plugin = _write_plugin(plugin_dir / "pinned.py", self._PLUGIN)
+        entry = self._pin(plugin)
+        if with_suffix:
+            entry = entry.replace("pinned:sha256=", "pinned.py:sha256=")
+
+        loader = PluginLoader([plugin_dir], allowlist=[entry])
+
+        assert [t.__name__ for t in loader.discover()] == ["PinnedToolkit"]
+        assert loader.validate() == []
+
+    def test_mismatched_pin_is_rejected_without_execution(
+        self,
+        plugin_dir: Path,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        marker = tmp_path / "executed"
+        _write_plugin(
+            plugin_dir / "pinned.py",
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n",
+        )
+        stale_pin = f"pinned:sha256={'0' * 64}"
+
+        loader = PluginLoader([plugin_dir], allowlist=[stale_pin])
+
+        assert loader.discover() == []
+        assert not marker.exists()
+        assert "plugin file hash mismatch" in caplog.text
+        assert any("hash mismatch" in e for e in loader.validate())
+
+    def test_edited_file_breaks_existing_pin(
+        self,
+        plugin_dir: Path,
+    ) -> None:
+        plugin = _write_plugin(plugin_dir / "pinned.py", self._PLUGIN)
+        original_pin = self._pin(plugin)
+        loader = PluginLoader([plugin_dir], allowlist=[original_pin])
+        assert len(loader.discover()) == 1
+
+        _write_plugin(plugin_dir / "pinned.py", self._PLUGIN + "\n# tampered\n")
+        fresh = PluginLoader([plugin_dir], allowlist=[original_pin])
+
+        assert fresh.discover() == []
+        assert any("hash mismatch" in e for e in fresh.validate())
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "pinned:sha256=",
+            "pinned:sha256=xyz",
+            "pinned:sha256=0" * 10,
+            ":sha256=" + "0" * 64,
+        ],
+    )
+    def test_malformed_pin_fails_closed(
+        self,
+        plugin_dir: Path,
+        entry: str,
+    ) -> None:
+        _write_plugin(plugin_dir / "pinned.py", self._PLUGIN)
+
+        loader = PluginLoader([plugin_dir], allowlist=[entry])
+
+        assert loader.discover() == []
+        assert loader.validate()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits required")
+class TestWorldWritableDirectory:
+    _PLUGIN = """
+from hive.tools import Toolkit, tool
+
+class DirToolkit(Toolkit):
+    @tool()
+    def f(self) -> str:
+        return "x"
+"""
+
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_world_writable_dir_is_rejected_without_execution(
+        self,
+        tmp_path: Path,
+        strict: bool,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        plugin_dir = tmp_path / "plugins"
+        plugin_dir.mkdir()
+        marker = tmp_path / "executed"
+        _write_plugin(
+            plugin_dir / "dirplugin.py",
+            f"from pathlib import Path\nPath({str(marker)!r}).touch()\n",
+        )
+        plugin_dir.chmod(0o777)
+
+        loader = PluginLoader([plugin_dir], allowlist=["dirplugin"], strict=strict)
+
+        try:
+            assert loader.discover() == []
+            assert not marker.exists()
+            assert "must not be" in caplog.text and "world-writable" in caplog.text
+        finally:
+            plugin_dir.chmod(0o755)
+
+    def test_group_writable_dir_allowed_unless_strict(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        plugin_dir = tmp_path / "plugins"
+        plugin_dir.mkdir()
+        plugin = _write_plugin(plugin_dir / "dirplugin.py", self._PLUGIN)
+        plugin.chmod(0o644)
+        plugin_dir.chmod(0o775)
+
+        try:
+            relaxed = PluginLoader([plugin_dir], allowlist=["dirplugin"], strict=False)
+            assert [t.__name__ for t in relaxed.discover()] == ["DirToolkit"]
+
+            strict_loader = PluginLoader([plugin_dir], allowlist=["dirplugin"], strict=True)
+            assert strict_loader.discover() == []
+            assert any("group/world-writable" in e for e in strict_loader.validate())
+        finally:
+            plugin_dir.chmod(0o755)
 
 
 class TestPluginConfigWiring:
@@ -393,6 +573,7 @@ class WiredToolkit(Toolkit):
 
         cfg = HiveConfig()
         cfg.plugins.enabled = True
+        cfg.plugins.allowlist = ["wired"]
         cfg.save(tmp_path / ".hive")
 
         daemon = HiveDaemon(tmp_path / ".hive", heartbeat=0, logs_dir=tmp_path / "logs")
@@ -400,3 +581,23 @@ class WiredToolkit(Toolkit):
         found = daemon._plugin_loader.discover()
         assert len(found) == 1
         assert found[0].__name__ == "WiredToolkit"
+
+    def test_enabled_config_without_allowlist_fails_closed_in_daemon(self, tmp_path: Path) -> None:
+        from hive.config import HiveConfig
+        from hive.daemon.loop import HiveDaemon
+        from hive.daemon.setup import initialize_hive
+
+        initialize_hive(tmp_path)
+        plugins_dir = tmp_path / ".hive" / "plugins"
+        plugins_dir.mkdir()
+        (plugins_dir / "wired.py").write_text(self._PLUGIN)
+
+        cfg = HiveConfig()
+        cfg.plugins.enabled = True
+        cfg.save(tmp_path / ".hive")
+
+        daemon = HiveDaemon(tmp_path / ".hive", heartbeat=0, logs_dir=tmp_path / "logs")
+        assert daemon._plugin_loader._enabled is True
+        assert daemon._plugin_loader.discover() == []
+        errors = daemon._plugin_loader.validate()
+        assert any("plugins.allowlist is empty" in error for error in errors)

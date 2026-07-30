@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.util
 import logging
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -13,6 +15,11 @@ from pathlib import Path
 from hive.tools.base import Toolkit
 
 logger = logging.getLogger(__name__)
+
+# Allowlist entries may pin content: ``name:sha256=<64 lowercase hex>``.
+# The digest pins the exact bytes approved by the operator, so a swapped or
+# edited plugin file is rejected instead of executed.
+_HASH_PIN_RE = re.compile(r"^(?P<name>.+):sha256=(?P<digest>[0-9a-f]{64})$", re.IGNORECASE)
 
 
 class PluginValidationError(ValueError):
@@ -23,12 +30,16 @@ class PluginLoader:
     """Scan directories for Python files that export Toolkit subclasses.
 
     Plugin files execute with full process privileges -- there is no sandboxing
-    or signature verification. ``allowlist`` restricts loading to named files
-    (by filename or stem); ``enabled=False`` turns discovery off entirely.
+    or signature verification. ``allowlist`` names which files may load (by
+    filename or stem, optionally pinned as ``name:sha256=<hex>``);
+    ``enabled=False`` turns discovery off entirely.
 
-    All enabled plugins receive path, duplicate-name, and write-permission
-    validation before import. ``strict=True`` additionally checks directory and
-    file ownership. These checks do not constrain code from an allowed plugin.
+    The policy fails closed: an enabled loader with an empty or invalid
+    allowlist loads nothing and reports policy errors via :meth:`validate`.
+    All enabled plugins receive path, duplicate-name, hash-pin, and
+    write-permission validation before import. ``strict=True`` additionally
+    checks directory and file ownership. These checks do not constrain code
+    from an allowed plugin.
     """
 
     def __init__(
@@ -41,7 +52,7 @@ class PluginLoader:
         self._dirs = plugin_dirs
         self._enabled = enabled
         self._strict = strict
-        self._allowlist, self._policy_errors = self._prepare_allowlist(allowlist)
+        self._allowlist, self._policy_errors = self._prepare_allowlist(allowlist, enabled=enabled)
         self._loaded: dict[str, type[Toolkit]] = {}
         self._loaded_modules: dict[str, Path] = {}
         self._seen_files: set[Path] = set()
@@ -99,24 +110,41 @@ class PluginLoader:
     def _prepare_allowlist(
         self,
         allowlist: list[str] | None,
-    ) -> tuple[set[str] | None, list[str]]:
-        """Normalize exact filename/stem entries; invalid policy fails closed."""
+        *,
+        enabled: bool,
+    ) -> tuple[dict[str, str | None] | None, list[str]]:
+        """Normalize filename/stem entries and optional ``:sha256=`` pins.
+
+        Returns a stem -> pinned-digest (or None) mapping. Any invalid policy
+        fails closed: the loader refuses to import anything until the policy
+        is fixed. An enabled loader with an empty allowlist is a policy error
+        -- "load everything" is never an implicit mode.
+        """
         if not allowlist:
+            if enabled:
+                return None, [
+                    "plugins.allowlist is empty; refusing to load any plugins "
+                    "(fail closed). Name each trusted file by filename or "
+                    "stem, optionally pinned as name:sha256=<hex>"
+                ]
             return None, []
 
-        normalized: set[str] = set()
+        normalized: dict[str, str | None] = {}
         errors: list[str] = []
         for entry in allowlist:
+            name_part, digest = self._split_hash_pin(entry, errors)
+            if name_part is None:
+                continue
             if (
-                not entry
-                or entry != entry.strip()
-                or "/" in entry
-                or "\\" in entry
-                or entry in {".", ".."}
+                not name_part
+                or name_part != name_part.strip()
+                or "/" in name_part
+                or "\\" in name_part
+                or name_part in {".", ".."}
             ):
                 errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
                 continue
-            stem = entry[:-3] if entry.endswith(".py") else entry
+            stem = name_part[:-3] if name_part.endswith(".py") else name_part
             if not stem:
                 errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
                 continue
@@ -129,13 +157,51 @@ class PluginLoader:
             if stem in normalized:
                 errors.append(f"duplicate plugin allowlist entry for {stem!r}")
                 continue
-            normalized.add(stem)
+            normalized[stem] = digest
         return normalized, errors
+
+    @staticmethod
+    def _split_hash_pin(
+        entry: str,
+        errors: list[str],
+    ) -> tuple[str | None, str | None]:
+        """Split ``name:sha256=<hex>``; malformed pins are policy errors.
+
+        A pin that cannot be parsed must never silently downgrade to an
+        unpinned entry, so malformed pins reject the whole policy.
+        """
+        if ":sha256=" not in entry.lower():
+            return entry, None
+        match = _HASH_PIN_RE.match(entry)
+        if match is None:
+            errors.append(
+                f"invalid plugin allowlist hash pin {entry!r}; use name:sha256=<64 lowercase hex>"
+            )
+            return None, None
+        return match.group("name"), match.group("digest").lower()
 
     def _matches_allowlist(self, path: Path) -> bool:
         if self._allowlist is None:
             return True
         return path.stem in self._allowlist
+
+    def _hash_pin_error(self, path: Path) -> str | None:
+        """Verify the file bytes against a pinned sha256 digest, if any."""
+        if self._allowlist is None:
+            return None
+        expected = self._allowlist.get(path.stem)
+        if expected is None:
+            return None
+        try:
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError as exc:
+            return f"cannot read plugin file for hash verification: {path}: {exc}"
+        if not hmac.compare_digest(actual, expected):
+            return (
+                f"plugin file hash mismatch: {path} "
+                f"(allowlist pins sha256={expected}, file is sha256={actual})"
+            )
+        return None
 
     def _collect_candidates(self, *, report_skips: bool) -> tuple[list[Path], list[str]]:
         """Collect import candidates and reject unsafe or ambiguous paths."""
@@ -179,6 +245,10 @@ class PluginLoader:
                 if error is not None:
                     errors.append(error)
                     continue
+                hash_error = self._hash_pin_error(candidate)
+                if hash_error is not None:
+                    errors.append(hash_error)
+                    continue
                 if candidate in seen_paths:
                     continue
                 seen_paths.add(candidate)
@@ -205,14 +275,22 @@ class PluginLoader:
             metadata = canonical.stat()
         except OSError as exc:
             return path, f"cannot inspect plugin directory {path}: {exc}"
-        if self._strict:
-            permission_error = self._permission_error(
-                canonical,
-                metadata,
-                require_owner=True,
-            )
-            if permission_error is not None:
-                return canonical, permission_error
+        # Directory writes are as dangerous as file writes: anyone who can
+        # write the directory can replace an allowlisted file (hash pins are
+        # the mitigation). Strict mode additionally checks group writes and
+        # ownership. POSIX mode bits are synthetic on other platforms, so the
+        # directory check is applied where portable (files keep their
+        # existing checks on every platform).
+        if os.name != "posix":
+            return canonical, None
+        permission_error = self._permission_error(
+            canonical,
+            metadata,
+            require_owner=self._strict,
+            reject_group_write=self._strict,
+        )
+        if permission_error is not None:
+            return canonical, permission_error
         return canonical, None
 
     def _validate_file(self, directory: Path, path: Path) -> tuple[Path, str | None]:
@@ -244,12 +322,20 @@ class PluginLoader:
         metadata: os.stat_result,
         *,
         require_owner: bool,
+        reject_group_write: bool = True,
     ) -> str | None:
-        """Reject group/world writes and optionally unexpected POSIX owners."""
-        unsafe_bits = stat.S_IMODE(metadata.st_mode) & (stat.S_IWGRP | stat.S_IWOTH)
+        """Reject unsafe write bits and optionally unexpected POSIX owners."""
+        write_bits = stat.S_IWOTH
+        if reject_group_write:
+            write_bits |= stat.S_IWGRP
+        unsafe_bits = stat.S_IMODE(metadata.st_mode) & write_bits
         if unsafe_bits:
+            if reject_group_write:
+                advice = "group/world-writable"
+            else:
+                advice = "world-writable"
             return (
-                f"plugin path must not be group/world-writable: {path} "
+                f"plugin path must not be {advice}: {path} "
                 f"(mode {stat.S_IMODE(metadata.st_mode):04o})"
             )
         if not require_owner:
