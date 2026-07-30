@@ -101,6 +101,7 @@ Interactive docs are auto-generated at `/docs` (Swagger) and `/redoc`.
 | `GET` | `/agents/{id}/history` | Goal history (`limit` 1-200, default 20) |
 | `POST` | `/agents/{id}/tasks` | Run a task now (synchronous) |
 | `POST` | `/agents/{id}/tasks/stream` | Run a task, stream tokens over SSE |
+| `GET` | `/events/stream` | Live daemon lifecycle event stream (SSE) |
 | `GET` | `/agents/{id}/goals` | List an agent's goals |
 | `GET` | `/status` | Status of all agents |
 | `GET` | `/healthz` | Liveness + readiness (DB reachable) |
@@ -190,7 +191,9 @@ and whether the limit has been exceeded. It requires the in-process daemon
 **Metrics.** `GET /metrics` serves Prometheus-format gauges: agents by status
 (`hive_agents_working`, `hive_agents_idle`, `hive_agents_waiting`,
 `hive_agents_paused`, `hive_agents_dead`) and `hive_goals_active` -- point a
-Prometheus scrape job at it directly.
+Prometheus scrape job at it directly. For push-based traces and metrics to any
+OTLP backend, see
+[Daemon Mode -- Observability](daemon-mode.md#observability-opentelemetry).
 
 **Pause/resume.** `POST /agents/{id}/pause` sets the agent to `paused`; the
 daemon skips paused agents each heartbeat and they stay paused across daemon
@@ -239,6 +242,56 @@ OUTPUT-stage redaction); the stream opens with a single `info` event
 (`token_streaming_suppressed_by_guardrails`) and delivers only the redacted final
 output in the `done` event. Clients should treat `info` as a cue to show a
 non-incremental progress indicator.
+
+## Daemon event stream (SSE)
+
+`GET /events/stream` is a daemon-wide, long-lived feed of lifecycle events --
+point an operator dashboard at it to watch agents in real time (distinct from
+`/agents/{id}/tasks/stream`, which carries token deltas for a single task run).
+It works in both server modes: with `--with-daemon` every daemon hook flows to
+the stream, and in stateless API-only mode the REST lifecycle events
+(`agent_spawned`, `agent_killed`, `agent_paused`, `agent_resumed`) still flow.
+
+```bash
+curl -N -H "X-Hive-Key: $HIVE_API_KEY" localhost:8000/events/stream
+```
+
+The stream opens with a `connected` event and sends a `heartbeat` event every
+30 seconds while idle, so clients can tell a quiet daemon from a dead
+connection. Each SSE message's `event:` line carries the event type; the `data:`
+line is a JSON object:
+
+```json
+{
+  "timestamp": "2026-07-31T09:15:00.123456+00:00",
+  "event_type": "goal_completed",
+  "agent_id": "coder-1a2b3c4d",
+  "goal_id": "goal-9f8e"
+}
+```
+
+Every payload has `timestamp` (ISO-8601, UTC), `event_type`, and `agent_id`
+(`null` for daemon-wide events like `budget_exceeded`), plus per-event fields:
+
+| Event type | Extra fields | Emitted when |
+|------------|--------------|--------------|
+| `cycle_start` | `cycle_num` | An agent's heartbeat cycle begins |
+| `cycle_end` | `cycle_num`, `result` | The cycle finishes (`result` is the outcome string) |
+| `goal_generated` | `goal_id`, `objective` | The agent commits to a new goal |
+| `goal_completed` | `goal_id` | A goal is marked complete |
+| `goal_abandoned` | `goal_id` | A goal is abandoned |
+| `suffering_changed` | `suffering_state` | The agent's suffering state changed (full state object) |
+| `agent_spawned` | `name`, `role`, `model` | An agent is created via `POST /agents` |
+| `agent_killed` | -- | An agent is killed via `DELETE /agents/{id}` |
+| `agent_paused` | -- | An agent is paused via `POST /agents/{id}/pause` |
+| `agent_resumed` | -- | A paused agent is resumed |
+| `budget_exceeded` | `spent_usd`, `budget_usd`, `spent_tokens`, `budget_tokens` | The daemon cost kill-switch fires |
+
+Backpressure is per client: each connection buffers up to 100 events; a slow
+client drops its oldest buffered events rather than slowing the daemon or other
+subscribers. Clients that need every event should keep up or reconnect --
+the stream is a live view, not a replayable log (for history, see the run logs
+via `/runs`).
 
 ## Sessions and multi-tenancy
 

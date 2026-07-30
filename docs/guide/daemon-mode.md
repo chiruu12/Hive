@@ -342,6 +342,124 @@ daemon.hooks.on("suffering_changed", on_suffering)
 daemon.hooks.off("suffering_changed", on_suffering)
 ```
 
+## Observability (OpenTelemetry)
+
+The daemon can export lifecycle traces and metrics to any OTLP-compatible
+backend -- Grafana, Datadog, Jaeger, Honeycomb, or an OpenTelemetry Collector.
+It is **off by default** and requires the `otel` extra:
+
+```bash
+pip install 'hive-agent[otel]'
+```
+
+Enable it in `.hive/config.yaml` (restart-required):
+
+```yaml
+observability:
+  otel_enabled: true
+  otel_endpoint: http://localhost:4317   # OTLP gRPC endpoint
+  otel_service_name: hive-daemon         # service.name resource attribute
+  otel_export_interval_s: 30.0           # buffer flush interval
+```
+
+The exporter subscribes to the [lifecycle hooks](#lifecycle-hooks) and converts
+them into spans. Cycle spans parent their phase and goal spans, so a backend
+shows one trace per agent cycle:
+
+| Span | Emitted on | Key attributes |
+|------|-----------|----------------|
+| `hive.daemon.cycle` | `cycle_start` / `cycle_end` | `hive.agent_id`, `hive.cycle_num`, `hive.status` (`error` when the cycle result is `error`) |
+| `hive.daemon.phase.<phase>` | `phase_enter` / `phase_exit` | `hive.phase`, child of the cycle span |
+| `hive.goal.generated` / `hive.goal.completed` / `hive.goal.abandoned` | goal hooks | `hive.goal_id`, `hive.goal_objective` (truncated to 200 chars; `generated` only); `abandoned` is marked `error` |
+| `hive.agent.suffering` | `suffering_changed` | `hive.suffering_load`, `hive.suffering_stressors`, `hive.suffering_crisis` |
+| `hive.daemon.guard_failed` | `guard_failed` | `hive.guard`, `hive.phase`, status `error` |
+
+A cycle that fails mid-phase closes the open phase span (as an error) so trace
+trees stay well-formed. Metrics export on the same interval:
+
+| Metric | Type | Attributes |
+|--------|------|-----------|
+| `hive.daemon.cycles` | counter | `hive.agent_id`, `hive.result` |
+| `hive.daemon.goals` | counter | `hive.agent_id`, `hive.event` (`generated` / `completed` / `abandoned`) |
+| `hive.agent.suffering_load` | histogram | `hive.agent_id` |
+
+Spans are buffered and flushed every `otel_export_interval_s` seconds, plus one
+final flush on daemon shutdown. Export is **fire-and-forget**: if the backend
+is down the daemon keeps cycling, and if the `otel` extra is not installed the
+daemon logs one warning at startup and runs with export disabled.
+
+### Local Jaeger
+
+Jaeger v2 receives OTLP natively -- no collector needed for a local loop:
+
+```yaml
+# docker-compose.yml
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.17.0
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4317:4317"    # OTLP gRPC (matches the otel_endpoint default)
+      - "4318:4318"    # OTLP HTTP
+```
+
+```bash
+docker compose up -d
+hive start
+# Open http://localhost:16686 and select the "hive-daemon" service.
+```
+
+### OpenTelemetry Collector + Jaeger
+
+For fan-out to multiple backends (or tail sampling, batching, auth), put a
+collector between the daemon and Jaeger:
+
+```yaml
+# docker-compose.yml
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector:0.157.0
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml
+    ports:
+      - "4317:4317"    # the daemon talks to the collector, not Jaeger directly
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/jaeger:2.17.0
+    ports:
+      - "16686:16686"  # Jaeger UI
+```
+
+```yaml
+# otel-collector.yaml -- receive OTLP from the daemon, forward traces to Jaeger.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+
+exporters:
+  otlp:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+  debug:
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp, debug]
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+Keep `otel_endpoint: http://localhost:4317` (now the collector). To ship to
+Datadog, Grafana Tempo, or another vendor instead, swap the collector's
+exporter block -- the daemon side speaks plain OTLP gRPC and needs no changes.
+
 ## Human-in-the-Loop Approvals
 
 Approvals are **off by default**. Some tools should not run without a human's

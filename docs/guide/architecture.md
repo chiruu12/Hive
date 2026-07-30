@@ -235,5 +235,9 @@ All config lives in `.hive/config.yaml` and env vars.
 | `server` | `api_key` | `str` | `""` | Require `X-Hive-Key` on REST data routes; empty = no auth (also `HIVE_API_KEY`) |
 | `server` | `cors_origins` | `list[str]` | `[]` | Allowed CORS origins; empty = no CORS middleware |
 | `server` | `session_ttl_hours` | `int` | `0` | Expire running sessions idle longer than this (via the janitor); 0 = never |
+| `observability` | `otel_enabled` | `bool` | `false` | Export daemon lifecycle spans/metrics to OTLP (requires the `[otel]` extra; also `HIVE_OTEL_ENABLED`) |
+| `observability` | `otel_endpoint` | `str` | `http://localhost:4317` | OTLP gRPC endpoint (also `HIVE_OTEL_ENDPOINT`) |
+| `observability` | `otel_service_name` | `str` | `hive-daemon` | `service.name` resource attribute (also `HIVE_OTEL_SERVICE_NAME`) |
+| `observability` | `otel_export_interval_s` | `float` | `30.0` | Span/metric buffer flush interval in seconds (also `HIVE_OTEL_EXPORT_INTERVAL_S`) |
 
-Env var overrides: `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`, `HIVE_STARTING_BALANCE`, etc.
+Env var overrides: `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`, `HIVE_STARTING_BALANCE`, `HIVE_OTEL_ENABLED`, `HIVE_OTEL_ENDPOINT`, etc.

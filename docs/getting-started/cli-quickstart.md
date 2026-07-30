@@ -181,7 +181,9 @@ still needs restart.
 
 Common environment overrides include `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`,
 `HIVE_PROFILES_DIR`, `HIVE_LOGS_DIR`, `HIVE_EVENT_LOG_FSYNC`, `HIVE_SEED`,
-`HIVE_API_KEY`, `HIVE_BUDGET_USD`, and `HIVE_BUDGET_TOKENS`.
+`HIVE_API_KEY`, `HIVE_BUDGET_USD`, `HIVE_BUDGET_TOKENS`, and the
+`HIVE_OTEL_*` observability variables (see
+[Daemon Mode -- Observability](../guide/daemon-mode.md#observability-opentelemetry)).
 
 See the [Hardening Guide](../hardening-guide.md) and
 [Daemon Mode -- Config hot-reload vs restart](../guide/daemon-mode.md#config-hot-reload-vs-restart).

@@ -382,6 +382,28 @@ class RetentionConfig(BaseModel):
         return v
 
 
+class ObservabilityConfig(BaseModel):
+    """OpenTelemetry/OTLP export of daemon lifecycle spans and metrics.
+
+    Disabled by default. Requires the ``otel`` extra
+    (``pip install 'hive-agent[otel]'``); when the SDK is missing the daemon
+    logs once and continues with export disabled. Export is fire-and-forget:
+    a failing backend never breaks a daemon cycle.
+    """
+
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://localhost:4317"
+    otel_service_name: str = "hive-daemon"
+    otel_export_interval_s: float = 30.0
+
+    @field_validator("otel_export_interval_s")
+    @classmethod
+    def _interval_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"otel_export_interval_s must be > 0, got {v}")
+        return v
+
+
 class ModelConfig(BaseModel):
     default_model: str = "claude-haiku-4-5"
     planning_model: str = "claude-sonnet-4-6"
@@ -412,6 +434,7 @@ class HiveConfig(BaseModel):
     plugins: PluginsConfig = PluginsConfig()
     retention: RetentionConfig = RetentionConfig()
     server: ServerConfig = ServerConfig()
+    observability: ObservabilityConfig = ObservabilityConfig()
     profiles_dir: str = ""
     logs_dir: str = "logs"
     # fsync every event-log append for crash durability (one fsync per event).
@@ -446,6 +469,10 @@ class HiveConfig(BaseModel):
             "HIVE_API_KEY": ("server", "api_key", str),
             "HIVE_BUDGET_USD": ("daemon", "budget_usd", float),
             "HIVE_BUDGET_TOKENS": ("daemon", "budget_tokens", int),
+            "HIVE_OTEL_ENABLED": ("observability", "otel_enabled", _parse_bool),
+            "HIVE_OTEL_ENDPOINT": ("observability", "otel_endpoint", str),
+            "HIVE_OTEL_SERVICE_NAME": ("observability", "otel_service_name", str),
+            "HIVE_OTEL_EXPORT_INTERVAL_S": ("observability", "otel_export_interval_s", float),
         }
 
         for env_key, (section, field, cast) in env_map.items():
@@ -539,6 +566,7 @@ _RESTART_PREFIXES: tuple[str, ...] = (
     "model.",
     "memory.",
     "server.",
+    "observability.",
     "suffering.",
 )
 

@@ -278,6 +278,11 @@ class RunLifecycle:
             logger.info("shutdown_phase=budget")
             await self._d.persist_budget()
 
+            # Flush pending OTEL spans/metrics before exit. OTelExporter is
+            # fire-and-forget: this never raises, even with the backend down.
+            logger.info("shutdown_phase=otel_flush")
+            self._d._otel.shutdown()
+
             # Defensive narrowing rather than asserts: this is the shutdown path, and
             # a crash here would lose life summaries (asserts also vanish under -O).
             if (

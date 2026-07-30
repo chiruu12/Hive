@@ -31,6 +31,7 @@ from hive.daemon.run_lifecycle import RunLifecycle
 from hive.daemon.toolkit_factory import ToolkitFactory
 from hive.daemon.wakeup import A2AWakeSource, FileWakeSource, NudgeWakeSource, WakeSource
 from hive.interactions.a2a import A2AStore
+from hive.logging.otel import OTelExporter
 from hive.logging.writer import LogWriter
 from hive.memory.events import EventLog, EventType
 from hive.memory.semantic import SemanticMemory
@@ -196,7 +197,7 @@ class HiveDaemon:
         budget_cfg = cfg.daemon
         self._budget_exceeded = False
 
-        def _on_budget_exceeded(summary: Any) -> None:
+        async def _on_budget_exceeded(summary: Any) -> None:
             if not self._budget_exceeded:
                 self._budget_exceeded = True
                 logger.error(
@@ -206,6 +207,13 @@ class HiveDaemon:
                     summary.budget_usd,
                     summary.spent_tokens,
                     summary.budget_tokens,
+                )
+                await self._hooks.emit(
+                    "budget_exceeded",
+                    spent_usd=summary.spent_usd,
+                    budget_usd=summary.budget_usd,
+                    spent_tokens=summary.spent_tokens,
+                    budget_tokens=summary.budget_tokens,
                 )
 
         self._budget = BudgetTracker(
@@ -250,9 +258,22 @@ class HiveDaemon:
         )
         self._run_lifecycle = RunLifecycle(self, self._agent_context)
 
+        # Observability -- optional OTLP export of lifecycle spans/metrics.
+        # Constructed unconditionally so the attribute is stable; attach/start
+        # are no-ops unless observability.otel_enabled is set, and a missing
+        # opentelemetry SDK degrades to disabled after one log line.
+        self._otel = OTelExporter(cfg.observability)
+        self._otel.attach(self._hooks)
+        self._otel.start()
+
     @property
     def hooks(self) -> HookRegistry:
         return self._hooks
+
+    @property
+    def otel(self) -> OTelExporter:
+        """The daemon's OTLP exporter (disabled no-op unless configured)."""
+        return self._otel
 
     @property
     def budget(self) -> BudgetTracker:
