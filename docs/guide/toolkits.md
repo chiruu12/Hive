@@ -284,19 +284,30 @@ from hive.tools.world.toolkit import WorldToolkit
 
 ## MCPToolkit
 
-Connect to external MCP servers and use their tools.
+Connect to external MCP servers and use their tools -- local servers over stdio, or remote servers over SSE / Streamable HTTP. See [MCP Tools](mcp.md) for the full guide.
 
 ```python
 from hive import MCPToolkit
 
+# Local server (stdio)
 async with await MCPToolkit.from_stdio("npx", ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]) as tk:
     agent = Agent(name="bot", model=Anthropic.lite(), toolkits=[tk])
+
+# Remote server (Streamable HTTP, with auth header)
+async with await MCPToolkit.from_streamable_http(
+    "http://localhost:3001/mcp",
+    headers={"Authorization": "Bearer <token>"},
+) as tk:
+    agent = Agent(name="remote", model=Anthropic.lite(), toolkits=[tk])
 ```
 
 | Method | Description |
 |--------|-------------|
 | `from_stdio(command, args, env, cwd)` | Connect via stdio transport |
-| `from_config(config)` | Connect from config dict |
+| `from_sse(url, headers, timeout, sse_read_timeout)` | Connect via SSE transport |
+| `from_streamable_http(url, headers, timeout, sse_read_timeout)` | Connect via Streamable HTTP transport |
+| `from_url(url, headers, transport, ...)` | Connect with auto-detected transport |
+| `from_config(config)` | Connect from config dict (stdio or remote) |
 | `get_tools()` | Get Hive Tool objects from MCP server |
 | `close()` | Close connection |
 

@@ -77,6 +77,11 @@ anthropic = ["anthropic"]
 openai = ["openai"]
 mcp = ["mcp"]
 cli = ["typer"]
+# LiteLLM / OpenAI function-calling interop (hive.compat). Tool schema
+# conversion works without this; the extra only backs LiteLLMProvider.
+compat = [
+    "litellm>=1.50,<2",
+]
 
 [project.scripts]
 hive = "hive.cli.main:app"
@@ -129,6 +134,7 @@ module = [
     "scipy.*",
     "pynput.*",
     "opentelemetry.*",
+    "litellm.*",
 ]
 ignore_missing_imports = true
 

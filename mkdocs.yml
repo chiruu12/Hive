@@ -61,6 +61,7 @@ nav:
     - System Overview: guide/system-overview.md
     - Developer Guide: guide/developer-guide.md
     - Built-in Toolkits: guide/toolkits.md
+    - MCP Tools: guide/mcp.md
     - Daemon Mode: guide/daemon-mode.md
     - Prompt Assembly: guide/prompt-assembly.md
     - Suffering System: guide/suffering.md

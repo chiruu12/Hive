@@ -81,6 +81,75 @@ class TestStatus:
         assert result.exit_code == 0
         assert "No agents" in result.output
 
+    def test_status_goal_column_truncates_and_dashes(self, in_tmp_cwd: Path) -> None:
+        """Goal cell shows the objective truncated to 40 chars, '-' when goalless."""
+        import asyncio
+
+        from hive.memory.store import HiveStore
+
+        _init(in_tmp_cwd)
+        _write_profile(in_tmp_cwd, "coder")
+        _write_profile(in_tmp_cwd, "reviewer")
+        assert runner.invoke(app, ["spawn", "coder"]).exit_code == 0
+        assert runner.invoke(app, ["spawn", "reviewer"]).exit_code == 0
+
+        store = HiveStore(in_tmp_cwd / ".hive" / "hive.db")
+        agents = asyncio.run(store.list_agents())
+        coder_id = next(a.agent_id for a in agents if a.name == "coder")
+        asyncio.run(store.save_goal("g1", coder_id, "word " * 30))
+
+        result = runner.invoke(app, ["status"])
+        assert result.exit_code == 0
+        # Rich wraps the cell at spaces; squash whitespace before checking the cut.
+        # 40 chars = 8 "word"s; the 9th (chars 41-45) must be truncated away.
+        squashed = "".join(result.output.split())
+        assert "word" * 8 in squashed
+        assert "word" * 9 not in squashed
+
+        reviewer_row = next(line for line in result.output.splitlines() if "reviewer" in line)
+        cells = [cell.strip() for cell in reviewer_row.split("│")]
+        assert cells[-2] == "-"  # goal is the last column
+
+    def test_status_fetches_goals_in_one_batch_query(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """status must batch the goal fetch, not issue one query per agent (N+1)."""
+        import asyncio
+
+        from hive.memory.store import HiveStore
+
+        _init(in_tmp_cwd)
+        for name in ("coder", "reviewer", "researcher"):
+            _write_profile(in_tmp_cwd, name)
+            assert runner.invoke(app, ["spawn", name]).exit_code == 0
+
+        store = HiveStore(in_tmp_cwd / ".hive" / "hive.db")
+        agents = asyncio.run(store.list_agents())
+        assert len(agents) == 3
+        for i, agent in enumerate(agents):
+            asyncio.run(store.save_goal(f"g{i}", agent.agent_id, f"objective {i}"))
+
+        calls = {"get_active_goal": 0, "get_active_goals_map": 0}
+        real_one = HiveStore.get_active_goal
+        real_map = HiveStore.get_active_goals_map
+
+        async def _one_spy(self: HiveStore, agent_id: str) -> dict[str, Any] | None:
+            calls["get_active_goal"] += 1
+            return await real_one(self, agent_id)
+
+        async def _map_spy(self: HiveStore) -> dict[str, str]:
+            calls["get_active_goals_map"] += 1
+            return await real_map(self)
+
+        monkeypatch.setattr(HiveStore, "get_active_goal", _one_spy)
+        monkeypatch.setattr(HiveStore, "get_active_goals_map", _map_spy)
+
+        result = runner.invoke(app, ["status"])
+        assert result.exit_code == 0
+        assert calls == {"get_active_goal": 0, "get_active_goals_map": 1}
+        for i in range(3):
+            assert f"objective {i}" in result.output
+
 
 class TestSpawn:
     def test_spawn_unknown_profile(self, in_tmp_cwd: Path) -> None:

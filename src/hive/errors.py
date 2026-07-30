@@ -31,6 +31,10 @@ class MissingDependencyError(HiveError, ImportError):
     """An optional dependency for a feature/provider is not installed."""
 
 
+class MCPConnectionError(HiveError, ConnectionError):
+    """Connecting to an MCP server failed (transport handshake or initialize)."""
+
+
 def require_dependency(module: str, extra: str) -> Any:
     """Import ``module``, raising a clear :class:`MissingDependencyError` if absent.
 
