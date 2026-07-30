@@ -120,6 +120,71 @@ async def test_my_provider():
     assert result.message.content == "Hello from MyProvider"
 ```
 
+## 2b. LiteLLM / OpenAI Tool Interop
+
+`hive.compat` converts Hive toolkits to the OpenAI function-calling wire format
+and executes the tool calls those APIs emit. Use it when an existing stack
+(LiteLLM, the OpenAI SDK, or any OpenAI-compatible client) should drive Hive
+tools without porting them.
+
+```python
+from hive.compat import HiveToolAdapter
+from hive.tools import Toolkit, tool
+
+class MathToolkit(Toolkit):
+    @tool()
+    def add(self, a: int, b: int) -> int:
+        """Add two numbers.
+
+        Args:
+            a: First addend.
+            b: Second addend.
+        """
+        return a + b
+
+adapter = HiveToolAdapter(MathToolkit())
+
+# 1. Hand the schemas to any OpenAI-compatible client (LiteLLM shown here).
+import litellm
+
+response = await litellm.acompletion(
+    model="claude-3-5-sonnet",
+    messages=[{"role": "user", "content": "What is 2 + 3?"}],
+    tools=adapter.to_openai_tools(),
+)
+
+# 2. Execute whatever tool calls come back against the Hive toolkit.
+for call in response.choices[0].message.tool_calls or []:
+    result = await adapter.from_openai_tool_call(call)  # "5"
+```
+
+Adapter API:
+
+- `to_openai_tools()` -- the `tools=` array (`type: "function"` entries).
+- `to_openai_functions()` -- the legacy `functions=` array (bare function objects).
+- `from_openai_tool_call(call)` -- runs one tool call (dict or SDK object) and
+  returns the tool's string result. Raises `KeyError` for unknown tools and
+  `ValueError` for malformed JSON arguments.
+
+`LiteLLMProvider` goes the other direction: it wraps `litellm.acompletion` as a
+Hive `BaseProvider`, so any LiteLLM model string works wherever Hive expects a
+provider (agents, routing, daemon). It needs the optional extra:
+
+```bash
+pip install 'hive-agent[compat]'
+```
+
+```python
+from hive.compat import LiteLLMProvider
+from hive.runtime.types import Message
+
+provider = LiteLLMProvider(model="gpt-4o", api_key="...", timeout=30)
+result = await provider.generate([Message.user("hi")])
+```
+
+Only schema conversion and call dispatch live here -- no agent-framework
+bridging, and `litellm` is never imported unless the provider is used.
+
 ## 3. Custom Stressor
 
 Register new stressor types via `StressorRegistry`. Agents can then experience stressors beyond the 6 built-in types.

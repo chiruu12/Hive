@@ -507,16 +507,66 @@ MCPToolkit.from_stdio(
 ) -> MCPToolkit
 ```
 
+### MCPToolkit.from_sse
+
+```python
+MCPToolkit.from_sse(
+    url: str,                                 # SSE endpoint (e.g. "http://localhost:3001/sse")
+    headers: dict[str, str] | None = None,    # HTTP headers (e.g. auth tokens)
+    timeout: float = 5.0,                     # HTTP timeout, seconds
+    sse_read_timeout: float = 300.0,          # SSE read timeout, seconds
+) -> MCPToolkit
+```
+
+### MCPToolkit.from_streamable_http
+
+```python
+MCPToolkit.from_streamable_http(
+    url: str,                                 # endpoint (e.g. "http://localhost:3001/mcp")
+    headers: dict[str, str] | None = None,    # HTTP headers (e.g. auth tokens)
+    timeout: float = 30.0,                    # HTTP timeout, seconds
+    sse_read_timeout: float = 300.0,          # streaming read timeout, seconds
+) -> MCPToolkit
+```
+
+### MCPToolkit.from_url
+
+```python
+MCPToolkit.from_url(
+    url: str,                                 # endpoint URL
+    headers: dict[str, str] | None = None,    # HTTP headers
+    transport: str = "auto",                  # "auto" | "sse" | "streamable_http"
+    timeout: float | None = None,             # None uses the transport default
+    sse_read_timeout: float = 300.0,
+) -> MCPToolkit
+```
+
+With `transport="auto"`, URLs ending in `/sse` use the SSE transport; everything
+else uses Streamable HTTP.
+
 ### MCPToolkit.from_config
 
 ```python
+# Stdio
 MCPToolkit.from_config({
     "command": "npx",
     "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
     "env": {"NODE_ENV": "production"},
     "cwd": "/opt/servers",
 })
+
+# Remote (SSE or Streamable HTTP)
+MCPToolkit.from_config({
+    "url": "http://localhost:3001/sse",
+    "headers": {"Authorization": "Bearer ..."},
+    "transport": "auto",        # optional
+    "timeout": 10.0,            # optional, seconds
+    "sse_read_timeout": 300.0,  # optional, seconds
+})
 ```
+
+Connection failures (connection refused, auth rejected, handshake errors) raise
+`hive.MCPConnectionError`, which subclasses both `HiveError` and `ConnectionError`.
 
 ---
 
