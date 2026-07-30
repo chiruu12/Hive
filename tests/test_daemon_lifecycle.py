@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from pathlib import Path
 
 import pytest
@@ -313,3 +314,117 @@ class TestCycleErrorIsolation:
             daemon._run_agent_cycle_guarded(good, 1, sem),
         )
         assert results == [None, "completed"]
+
+
+class _QuickSource:
+    """Wake source that fires once per wait, quickly, for wake-reason tests."""
+
+    async def wait(self) -> str:
+        await asyncio.sleep(0.02)
+        return "test_event"
+
+
+class TestHeartbeatSleepWake:
+    """Sleep/wake path: wake reasons reported on both branches, tasks never leak."""
+
+    @pytest.mark.asyncio
+    async def test_sleep_or_wake_reports_stop(self, hive_dir: Path) -> None:
+        """stop() winning the race returns the "stop" wake reason."""
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon._stop_event = asyncio.Event()
+        daemon._stop_event.set()
+
+        reason = await daemon._heartbeat_loop._sleep_or_wake()
+        assert reason == "stop"
+
+    @pytest.mark.asyncio
+    async def test_sleep_or_wake_reports_wake_source(self, hive_dir: Path) -> None:
+        """A firing wake source beats the pending stop event and is reported."""
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon._stop_event = asyncio.Event()  # never set
+        daemon.add_wake_source(_QuickSource())
+
+        reason = await daemon._heartbeat_loop._sleep_or_wake()
+        assert reason == "test_event"
+
+    @pytest.mark.asyncio
+    async def test_sleep_or_wake_timeout_when_nothing_fires(self, hive_dir: Path) -> None:
+        """With no stop and no wake, the race ends as a plain timeout beat."""
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon._heartbeat = 0.05
+        daemon._stop_event = asyncio.Event()  # never set
+
+        reason = await daemon._heartbeat_loop._sleep_or_wake()
+        assert reason == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_sleep_or_wake_no_stop_event_branch(self, hive_dir: Path) -> None:
+        """Without a stop event, the composite result is returned directly."""
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon.add_wake_source(_QuickSource())
+        assert daemon._stop_event is None
+
+        reason = await daemon._heartbeat_loop._sleep_or_wake()
+        assert reason == "test_event"
+
+    @pytest.mark.asyncio
+    async def test_sleep_or_wake_races_leave_no_pending_tasks(self, hive_dir: Path) -> None:
+        """Repeated stop/wake/timeout races must always reap both race tasks."""
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon._heartbeat = 0.05
+        loop = daemon._heartbeat_loop
+
+        def _pending() -> set[asyncio.Task[object]]:
+            current = asyncio.current_task()
+            return {t for t in asyncio.all_tasks() if t is not current and not t.done()}
+
+        baseline = _pending()
+        for i in range(30):
+            daemon._stop_event = asyncio.Event()
+            if i % 3 == 0:
+                daemon._stop_event.set()  # stop already fired before the race
+            elif i % 3 == 1:
+                # stop lands mid-race, ahead of the heartbeat timeout
+                asyncio.get_running_loop().call_later(0.01, daemon._stop_event.set)
+            # i % 3 == 2: nothing fires -- heartbeat timeout wins
+            reason = await loop._sleep_or_wake()
+            assert reason in {"stop", "timeout"}
+
+        await asyncio.sleep(0.1)  # let any reaped tasks finish unwinding
+        assert _pending() == baseline
+
+    @pytest.mark.asyncio
+    async def test_wake_reason_logged_with_stop_event(
+        self, hive_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """stop_event branch: an external wake is logged with its reason."""
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon.add_wake_source(_QuickSource())
+
+        with caplog.at_level(logging.INFO, logger="hive.daemon.heartbeat"):
+            await daemon.start(max_cycles=2)
+
+        assert "Daemon woken by: test_event" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_wake_reason_logged_without_stop_event(
+        self, hive_dir: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No-stop_event branch: the wake reason is logged there too."""
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+
+        daemon = HiveDaemon(hive_dir, heartbeat=100, logs_dir=hive_dir.parent / "logs")
+        daemon._store = store  # run() without start() needs an initialized store
+        daemon._running = True
+        daemon.add_wake_source(_QuickSource())
+        # start() normally does this; run() needs a run dir for cycle logs.
+        daemon._log.start_run(heartbeat=daemon._heartbeat, profiles=[], agents=[], tools=[])
+
+        with caplog.at_level(logging.INFO, logger="hive.daemon.heartbeat"):
+            await daemon._heartbeat_loop.run(max_cycles=2)
+
+        assert "Daemon woken by: test_event" in caplog.text

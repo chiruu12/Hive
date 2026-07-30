@@ -148,31 +148,60 @@ class HeartbeatLoop:
             if max_cycles is not None and cycles_run >= max_cycles:
                 break
 
-            # Sleep the heartbeat, but wake on stop signal or external events
-            # (A2A messages, nudges, file changes).  The CompositeWakeSource
-            # races all sources and returns the first to fire, or "timeout"
-            # when the heartbeat elapses.
-            composite = CompositeWakeSource(self._d._wake_sources, self._d._heartbeat)
-            if self._d._stop_event is not None:
-                # Race: stop-event vs. external wake sources vs. heartbeat timeout
-                stop_task = asyncio.create_task(self._d._stop_event.wait())
-                wake_task = asyncio.create_task(composite.wait())
-                try:
-                    done, pending = await asyncio.wait(
-                        [stop_task, wake_task],
-                        timeout=self._d._heartbeat,
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for t in pending:
-                        t.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await t
-                except TimeoutError:
-                    pass
-            else:
-                wake_reason = await composite.wait()
-                if wake_reason != "timeout":
-                    logger.info("Daemon woken by: %s", wake_reason)
+            # Sleep the heartbeat, but wake early on a stop signal or external
+            # events (A2A messages, nudges, watched-file changes).
+            wake_reason = await self._sleep_or_wake()
+            if wake_reason != "timeout":
+                logger.info("Daemon woken by: %s", wake_reason)
+
+    async def _sleep_or_wake(self) -> str:
+        """Sleep one heartbeat and report why the sleep ended.
+
+        Returns ``"stop"`` when stop() won the race, ``"timeout"`` when the
+        full heartbeat elapsed, or the firing wake source's label otherwise.
+        """
+        # The CompositeWakeSource races all sources and returns the first to
+        # fire, or "timeout" when the heartbeat elapses.
+        composite = CompositeWakeSource(self._d._wake_sources, self._d._heartbeat)
+        stop_event = self._d._stop_event
+        if stop_event is None:
+            return await composite.wait()
+
+        # Race: stop-event vs. external wake sources vs. heartbeat timeout.
+        stop_task = asyncio.create_task(stop_event.wait())
+        wake_task = asyncio.create_task(composite.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                [stop_task, wake_task],
+                timeout=self._d._heartbeat,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done:
+                # Consume a same-tick wake outcome so a source failure never
+                # goes unretrieved; stop still wins the race.
+                if wake_task.done() and not wake_task.cancelled():
+                    wake_task.exception()
+                return "stop"
+            if wake_task in done:
+                if wake_task.cancelled():
+                    return "timeout"
+                exc = wake_task.exception()
+                if exc is None:
+                    return wake_task.result()
+                # A failing wake source must not kill the heartbeat; treat it
+                # as an ordinary beat boundary.
+                logger.warning("Wake source failed: %r", exc)
+            return "timeout"
+        finally:
+            # Always cancel and reap the loser(s) -- including when this
+            # coroutine is itself cancelled -- so neither the stop-event waiter
+            # nor the composite's pollers leak across beats. asyncio.wait
+            # reports timed-out tasks as pending; it never raises TimeoutError.
+            for t in (stop_task, wake_task):
+                if not t.done():
+                    t.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await t
 
     async def _gather_cycles(
         self,
