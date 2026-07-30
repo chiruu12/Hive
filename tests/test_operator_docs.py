@@ -28,8 +28,10 @@ def test_config_truth_docs_name_all_three_views_and_restart_scope() -> None:
     cli = (_ROOT / "docs/guide/cli-reference.md").read_text()
     rest = (_ROOT / "docs/guide/rest-api.md").read_text()
 
-    for flag in ("--persisted", "--effective", "--live"):
+    for flag in ("--persisted", "--effective", "--live", "--explain"):
         assert flag in cli
+    assert "reload_class" in cli
     assert "live_source" in rest
     assert "pending_restart_fields" in rest
     assert "standalone daemon's memory" in rest
+    assert "\N{EM DASH}" not in cli

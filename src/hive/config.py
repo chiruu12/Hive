@@ -420,6 +420,36 @@ class MemoryConfig(BaseModel):
     unified: bool = True
 
 
+# Env var → (section, field|None, cast). ``field`` is None for root-level keys.
+# Shared by ``HiveConfig.load`` and ``hive config --explain``.
+ENV_CONFIG_MAP: dict[str, tuple[str, str | None, Callable[[str], Any]]] = {
+    "HIVE_HEARTBEAT": ("daemon", "heartbeat", int),
+    "HIVE_MAX_RETRIES": ("daemon", "max_retries", int),
+    "HIVE_DEFAULT_MODEL": ("model", "default_model", str),
+    "HIVE_STARTING_BALANCE": ("economy", "starting_balance", float),
+    "HIVE_PROFILES_DIR": ("profiles_dir", None, str),
+    "HIVE_LOGS_DIR": ("logs_dir", None, str),
+    "HIVE_EVENT_LOG_FSYNC": ("event_log_fsync", None, _parse_bool),
+    "HIVE_SEED": ("seed", None, int),
+    "HIVE_API_KEY": ("server", "api_key", str),
+    "HIVE_BUDGET_USD": ("daemon", "budget_usd", float),
+    "HIVE_BUDGET_TOKENS": ("daemon", "budget_tokens", int),
+    "HIVE_OTEL_ENABLED": ("observability", "otel_enabled", _parse_bool),
+    "HIVE_OTEL_ENDPOINT": ("observability", "otel_endpoint", str),
+    "HIVE_OTEL_SERVICE_NAME": ("observability", "otel_service_name", str),
+    "HIVE_OTEL_EXPORT_INTERVAL_S": ("observability", "otel_export_interval_s", float),
+}
+
+
+def env_override_for_path(path: str) -> str | None:
+    """Return the env var that overrides ``path``, if any."""
+    for env_key, (section, field, _cast) in ENV_CONFIG_MAP.items():
+        mapped = f"{section}.{field}" if field else section
+        if mapped == path:
+            return env_key
+    return None
+
+
 class HiveConfig(BaseModel):
     """Root configuration for all of Hive."""
 
@@ -457,25 +487,7 @@ class HiveConfig(BaseModel):
                     file_data = yaml.safe_load(f) or {}
                 data.update(file_data)
 
-        env_map: dict[str, tuple[str, str | None, Callable[[str], Any]]] = {
-            "HIVE_HEARTBEAT": ("daemon", "heartbeat", int),
-            "HIVE_MAX_RETRIES": ("daemon", "max_retries", int),
-            "HIVE_DEFAULT_MODEL": ("model", "default_model", str),
-            "HIVE_STARTING_BALANCE": ("economy", "starting_balance", float),
-            "HIVE_PROFILES_DIR": ("profiles_dir", None, str),
-            "HIVE_LOGS_DIR": ("logs_dir", None, str),
-            "HIVE_EVENT_LOG_FSYNC": ("event_log_fsync", None, _parse_bool),
-            "HIVE_SEED": ("seed", None, int),
-            "HIVE_API_KEY": ("server", "api_key", str),
-            "HIVE_BUDGET_USD": ("daemon", "budget_usd", float),
-            "HIVE_BUDGET_TOKENS": ("daemon", "budget_tokens", int),
-            "HIVE_OTEL_ENABLED": ("observability", "otel_enabled", _parse_bool),
-            "HIVE_OTEL_ENDPOINT": ("observability", "otel_endpoint", str),
-            "HIVE_OTEL_SERVICE_NAME": ("observability", "otel_service_name", str),
-            "HIVE_OTEL_EXPORT_INTERVAL_S": ("observability", "otel_export_interval_s", float),
-        }
-
-        for env_key, (section, field, cast) in env_map.items():
+        for env_key, (section, field, cast) in ENV_CONFIG_MAP.items():
             val = os.environ.get(env_key)
             if val is not None:
                 if field:
@@ -599,6 +611,11 @@ def classify_config_reload(keys: set[str]) -> dict[str, ReloadStatus]:
         else:
             result[key] = "restart_required"
     return result
+
+
+def reload_class_for_path(path: str) -> ReloadStatus:
+    """Return the reload class for a single config path."""
+    return classify_config_reload({path})[path]
 
 
 def reload_config_from_disk(hive_dir: Path | None = None) -> HiveConfig:

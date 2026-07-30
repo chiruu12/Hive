@@ -95,6 +95,7 @@ Interactive docs are auto-generated at `/docs` (Swagger) and `/redoc`.
 | `GET` | `/agents/{id}` | Agent detail |
 | `PATCH` | `/agents/{id}` | Update model/role -- `{"model": "...", "role": "..."}` |
 | `DELETE` | `/agents/{id}` | Kill an agent |
+| `POST` | `/agents/{id}/clone` | Clone agent -- `{"name": "...", "with_memory": false, "with_goals": false, "with_identity": false}` |
 | `POST` | `/agents/{id}/nudge` | Send a nudge -- `{"message": "..."}` (stored raw; sanitized at goal-generation) |
 | `POST` | `/agents/{id}/pause` | Pause -- the daemon skips the agent until resumed |
 | `POST` | `/agents/{id}/resume` | Resume a paused agent |
@@ -124,8 +125,16 @@ Interactive docs are auto-generated at `/docs` (Swagger) and `/redoc`.
 
 ```bash
 curl -X POST localhost:8000/agents -d '{"preset":"coder"}' -H 'Content-Type: application/json'
+curl -X POST localhost:8000/agents/coder-abc123/clone \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"bob","with_memory":false,"with_goals":false,"with_identity":false}'
 curl localhost:8000/status
 ```
+
+**Clone.** `POST /agents/{id}/clone` mirrors `hive clone`: default copies
+profile (role/model) and notepad; set `with_memory` / `with_goals` /
+`with_identity` to opt into heavier state. Response:
+`{"agent_id","name","source_id","copied"}` (HTTP 201).
 
 ## Operations endpoints
 

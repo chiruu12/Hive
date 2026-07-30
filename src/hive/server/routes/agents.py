@@ -14,6 +14,8 @@ from hive.server.deps import ServerContext, get_context, resolve_agent_id
 from hive.server.event_stream import DaemonEvent
 from hive.server.schemas import (
     AgentSummary,
+    CloneRequest,
+    CloneResponse,
     NudgeRequest,
     SpawnRequest,
     SpawnResponse,
@@ -79,6 +81,46 @@ async def list_agents(
         )
         for a in agents
     ]
+
+
+@router.post("/{agent_id}/clone", response_model=CloneResponse, status_code=201)
+async def clone_agent_endpoint(
+    agent_id: str,
+    body: CloneRequest,
+    ctx: ServerContext = Depends(get_context),
+) -> CloneResponse:
+    """Clone an agent (profile + notepad by default; optional memory/goals/identity)."""
+    from hive.cli.clone import CloneError, CloneOptions, clone_agent
+
+    resolved = await resolve_agent_id(ctx.store, agent_id)
+    try:
+        result = await clone_agent(
+            ctx.hive_dir,
+            resolved,
+            body.name,
+            CloneOptions(
+                with_memory=body.with_memory,
+                with_goals=body.with_goals,
+                with_identity=body.with_identity,
+            ),
+        )
+    except CloneError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    ctx.event_bus.publish(
+        DaemonEvent.now(
+            "agent_spawned",
+            agent_id=result.agent_id,
+            name=result.name,
+            role=result.role,
+            model=result.model,
+        )
+    )
+    return CloneResponse(
+        agent_id=result.agent_id,
+        name=result.name,
+        source_id=result.source_id,
+        copied=result.copied,
+    )
 
 
 @router.get("/{agent_id}", response_model=AgentSummary)

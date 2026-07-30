@@ -660,10 +660,19 @@ Implement the `Trigger` protocol for custom trigger types.
 
 ## 11. Plugin System
 
-Drop a Python file containing a `Toolkit` subclass in `.hive/plugins/`. Enable
-plugin loading in `.hive/config.yaml` first (disabled by default for security --
-plugins execute arbitrary Python with full process privileges, and agents can
-write new plugin files that hot-load every 10 daemon cycles):
+Drop a Python file containing a `Toolkit` subclass in `.hive/plugins/`, or
+scaffold one with the CLI:
+
+```bash
+hive plugins new calculator          # writes .hive/plugins/calculator.py
+hive plugins list                    # inventory (no import)
+hive plugins validate                # allowlist/hash/path checks (no import)
+```
+
+`hive plugins new` does **not** enable loading. Enable plugin loading in
+`.hive/config.yaml` explicitly (disabled by default for security -- plugins
+execute arbitrary Python with full process privileges, and agents can write
+new plugin files that hot-load every 10 daemon cycles):
 
 ```yaml
 plugins:
@@ -675,9 +684,10 @@ plugins:
 
 The allowlist is **required** when plugins are enabled -- an empty allowlist
 fails closed and nothing loads. Entries match by filename or stem; adding
-`:sha256=<hex>` (from `sha256sum .hive/plugins/*.py`) rejects the file if its
-bytes change after you approved it. Once enabled, allowlisted plugins are
-auto-discovered and loaded every 10 daemon cycles.
+`:sha256=<hex>` (from `sha256sum .hive/plugins/*.py` or the pin printed by
+`hive plugins new`) rejects the file if its bytes change after you approved
+it. Once enabled, allowlisted plugins are auto-discovered and loaded every
+10 daemon cycles.
 
 ```python
 # .hive/plugins/calculator.py
@@ -713,8 +723,9 @@ def test_plugin_discovered():
     An allowlisted plugin runs with the daemon's full privileges -- it can
     read every secret the daemon can and crash the process. The allowlist and
     hash pins prove *which* files load and that approved bytes haven't been
-    swapped; they do not constrain what approved code does. Only enable
-    plugins you trust as much as the daemon itself. See
+    swapped; they do not constrain what approved code does. `hive plugins
+    validate` checks policy without importing plugins; it is not isolation.
+    Only enable plugins you trust as much as the daemon itself. See
     [the plugin sandbox design](../plans/plugin-sandbox-design.md) for the
     threat model and the planned subprocess-isolation phase (#42).
 

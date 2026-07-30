@@ -16,6 +16,22 @@ class SpawnResponse(BaseModel):
     agent_id: str
 
 
+class CloneRequest(BaseModel):
+    """Body for ``POST /agents/{id}/clone``."""
+
+    name: str
+    with_memory: bool = False
+    with_goals: bool = False
+    with_identity: bool = False
+
+
+class CloneResponse(BaseModel):
+    agent_id: str
+    name: str
+    source_id: str
+    copied: list[str] = Field(default_factory=list)
+
+
 class AgentSummary(BaseModel):
     agent_id: str
     name: str

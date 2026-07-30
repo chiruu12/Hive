@@ -11,13 +11,26 @@ first; simulations and demos are separate below.
 hive init
 ```
 
-Creates a `.hive/` directory with configuration and database.
+On a TTY, `hive init` offers a first-run menu: `[1] Quick start`, `[2] Secure`,
+`[3] Custom profiles`. Non-interactive environments (CI, pipes) skip prompts and
+use quick start. Useful flags:
+
+```bash
+hive init --yes                 # quick start, no prompts
+hive init --secure              # init + apply secure template
+hive init --profiles coder,researcher
+```
+
+Creates a `.hive/` directory with configuration and database, checks for a
+model API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY`), and
+prints a next-steps panel.
 
 ### 2. Apply the secure template
 
 Global defaults remain local-first: guardrails and approval are off, budgets are
 unlimited, and event-log fsync is off. Merge the package-shipped production
-template without changing those global defaults:
+template without changing those global defaults (or pass `--secure` to
+`hive init`):
 
 ```bash
 hive config --apply-secure
@@ -143,7 +156,7 @@ simulation from named YAML profiles.
 
 | Command | Description |
 |---------|-------------|
-| `hive init` | Initialize `.hive/` directory |
+| `hive init` | Initialize `.hive/` (guided wizard on TTY; `--yes` / `--secure` / `--profiles`) |
 | `hive new <name>` | Scaffold a project from a template |
 | `hive start -p <profiles>` | Start daemon with named profiles |
 | `hive stop` / `hive restart` | Stop or restart the daemon from another terminal |

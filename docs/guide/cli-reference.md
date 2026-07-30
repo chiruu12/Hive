@@ -12,6 +12,9 @@ document to stdout with no Rich markup, so the output is safe to pipe into
 - `hive doctor --json` -- health check results
 - `hive budget --json` -- spend summary
 - `hive config --json` -- persisted/effective/live config views (secrets redacted)
+- `hive plugins list|validate|new --json` -- plugin inventory, policy check, scaffold
+- `hive backup|restore|migrate --json` -- pack/unpack `.hive/` archives
+- `hive clone --json` -- duplicate an agent
 - `hive runs --json` -- run history
 - `hive approvals --json` -- pending approvals
 
@@ -38,7 +41,36 @@ payload. Numeric budgets/counts like `budget_tokens` are never redacted.
 
 ### `hive init`
 
-Initialize a new hive in the current directory. Creates `.hive/` with config, database, and directory structure.
+Initialize a new hive in the current directory. Creates `.hive/` with config,
+database, and directory structure.
+
+On a TTY with no selecting flags, shows a first-run menu:
+
+1. Quick start -- local-first defaults
+2. Secure -- merge the package-shipped secure template (same as
+   `hive config --apply-secure`)
+3. Custom profiles -- choose profiles recommended for `hive start -p`
+
+Non-TTY runs never prompt (CI-safe) and use quick start unless `--secure` or
+`--profiles` is set. After init, Hive warns if no model API key is set
+(`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GROQ_API_KEY`) and prints a
+next-steps panel.
+
+```bash
+hive init
+hive init --yes
+hive init --secure
+hive init --profiles coder,researcher
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-y`, `--yes` | `false` | Skip prompts; quick-start defaults |
+| `--secure` | `false` | Apply secure template after init |
+| `-p`, `--profiles` | _(none)_ | Comma-separated profiles for next-steps / `hive start` |
+
+`--yes` does not flip global guardrails/approval defaults. Use `--secure` or
+`hive config --apply-secure` for the production posture.
 
 ### `hive new`
 
@@ -116,6 +148,27 @@ hive spawn researcher
 ```
 
 Available profiles: `coder`, `researcher`, `reviewer`, `tester`, `writer`, `gambler`, `philosopher`, `hustler`, `oracle`.
+
+### `hive clone`
+
+Duplicate an existing agent. By default copies profile fields (role/model) and
+notepad; optional flags add semantic memory, goals, and identity.
+
+```bash
+hive clone coder-abc123 bob
+hive clone coder bob --with-memory --with-goals --with-identity
+hive clone coder bob --json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--with-memory` | `false` | Copy `.hive/memory/<src>/` (rewrites `agent_id`) |
+| `--with-goals` | `false` | Copy goal history with remapped IDs |
+| `--with-identity` | `false` | Copy identity narrative / traits |
+| `--json` | `false` | Machine-readable payload |
+
+The new agent id is `<name>-<8 hex>`. REST equivalent:
+`POST /agents/{id}/clone` with body `{"name": "...", ...}`.
 
 ### `hive kill`
 
@@ -236,6 +289,32 @@ unlimited, budget persistence is disabled while limits are set,
 ```bash
 hive doctor --json
 ```
+
+### `hive backup` / `restore` / `migrate`
+
+Pack and unpack `.hive/` state as a gzipped tar archive. Default packs exclude
+`workspaces/`, `logs/`, and runtime locks (`daemon.pid`). `migrate` is an alias
+for `restore` (move state onto this host).
+
+```bash
+hive backup                              # → hive-backup-<timestamp>.tar.gz
+hive backup ./my-hive.tar.gz --json
+hive backup --include-logs --include-workspaces
+hive restore ./my-hive.tar.gz
+hive restore ./my-hive.tar.gz --target /path/to/project --force
+hive migrate ./my-hive.tar.gz --json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--include-logs` | `false` | Also pack the resolved run-logs directory |
+| `--include-workspaces` | `false` | Include `.hive/workspaces` |
+| `-f`, `--force` | `false` | Allow backup/restore while daemon running; overwrite existing `.hive/` on restore |
+| `-t`, `--target` | cwd | Project directory that receives `.hive/` (restore/migrate) |
+| `--json` | `false` | Machine-readable payload |
+
+Backup/restore refuse a live daemon unless `--force` is set. After restore,
+run `hive doctor` then `hive start`.
 
 `--json` emits a `checks` array (`name`, `status`, `message`, `fix` per
 check) plus a `summary` of counts. Exit codes: `0` all ok, `1` any `fail`,
@@ -410,12 +489,22 @@ hive config                          # persisted YAML only
 hive config --persisted              # explicit persisted view
 hive config --effective              # persisted + .env/environment
 hive config --live                   # API/embedded-daemon memory via REST
+hive config --explain                # list config sections
+hive config --explain daemon.budget_usd  # key detail (current/default/source/type/reload/env)
 hive config daemon.heartbeat         # show one persisted key
 hive config daemon.heartbeat 30      # set a value
 hive config --secure-template        # print copyable installed template path
 hive config --apply-secure           # merge production template
 hive config --validate               # validate effective config
 ```
+
+`--explain` with no path lists top-level sections (and root leaves). With a
+section path (`daemon`) it lists keys under that section. With a leaf path
+(`daemon.budget_usd`) it shows current value, default, **source**
+(`env` / `file` / `default` -- same precedence as `HiveConfig.load`), type,
+description, reload class (`applied` or `restart_required`), and env override
+when one exists. The catalog is built from the `HiveConfig` models plus the
+hot-reload and env-override maps -- it does not require editing YAML to browse.
 
 Every view also accepts `--json`. Plain `hive config --json` emits all truth
 views at once (`persisted`, `effective`, `live`, `live_source`,
@@ -424,14 +513,19 @@ views at once (`persisted`, `effective`, `live`, `live_source`,
 `{"view", "config", "restart_required_fields", "profiles"}` document;
 `--live --json` relays the REST views. Key reads emit
 `{"key", "value", "view"}`, sets emit `{"set", "value", "restart_required",
-"message"}`, and `--validate --json` emits `{"valid", "warnings"}`. Secret
-values (`server.api_key` and similar) are redacted. Note the CLI is a
+"message"}`, `--validate --json` emits `{"valid", "warnings"}`, and
+`--explain --json` emits either a `sections` list or a key/section explain
+document (`path`/`current`/`default`/`source`/`type`/`description`/
+`reload_class`/`env_override`, or `section`/`keys` with per-key `source`).
+Secret values (`server.api_key` and similar) are redacted. Note the CLI is a
 separate process, so `live` is `null` in plain `--json` output -- use
 `--live --json` for the REST snapshot.
 
 ```bash
 hive config --json                   # all views, secrets redacted
 hive config --effective --json       # one view
+hive config --explain --json         # section catalog
+hive config --explain daemon.budget_usd --json
 hive config daemon.heartbeat --json  # {"key": "daemon.heartbeat", "value": 10, "view": "persisted"}
 ```
 
@@ -457,6 +551,42 @@ hive profiles coder        # print coder.yaml
 Resolution is shared by CLI, daemon, and API: `HIVE_PROFILES_DIR` or
 `profiles_dir`, then `<project>/profiles/`, then the package-shipped profiles.
 The command prints both the resolved path and source.
+
+### `hive plugins`
+
+List, validate, and scaffold Toolkit plugins under `.hive/plugins/` (and the
+sibling project `plugins/` directory). Loading stays **disabled by default**
+(`plugins.enabled: false`). These commands never claim a sandbox -- allowlisted
+plugins run with the daemon's full process privileges.
+
+```bash
+hive plugins list
+hive plugins list --json
+hive plugins validate
+hive plugins validate --json
+hive plugins new calculator
+hive plugins new calculator --json
+hive plugins new calculator --force   # overwrite existing file
+```
+
+| Command | Description |
+|---------|-------------|
+| `list` | Inventory `*.py` files (name, path, allowlist/pin status, sha256). Does not import plugins. |
+| `validate` | Check allowlist / hash-pin / path policy via `PluginLoader.validate()` without executing plugin code. |
+| `new <name>` | Scaffold a `Toolkit` template in `.hive/plugins/<name>.py` and print allowlist / sha256 next steps. Does **not** set `plugins.enabled: true`. |
+
+`--json` exit codes follow the shared contract: `0` ok, `1` policy/path errors
+(or missing `.hive`), `2` warnings that need operator action (for example an
+enabled allowlist with no sha256 pins).
+
+After scaffolding:
+
+1. Add the stem to `plugins.allowlist` (optionally pin as `name:sha256=<hex>`).
+2. Set `plugins.enabled: true` only if you trust the file as much as the daemon.
+3. `hive restart`, then `hive plugins validate`.
+
+See [Plugin System](../extending/index.md#11-plugin-system) and
+[plugin sandbox design](../plans/plugin-sandbox-design.md).
 
 ## Models & Benchmarking
 

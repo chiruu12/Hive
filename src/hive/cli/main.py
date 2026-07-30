@@ -13,6 +13,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from hive.cli.backup import register as register_backup
+from hive.cli.clone import register as register_clone
 from hive.cli.jsonio import (
     EXIT_ACTION_NEEDED,
     EXIT_ERROR,
@@ -21,6 +23,7 @@ from hive.cli.jsonio import (
     redact_pair,
     redact_secrets,
 )
+from hive.cli.plugins_cmd import plugins_app
 
 app = typer.Typer(
     name="hive",
@@ -148,16 +151,34 @@ def _approval_arguments_json(raw: Any) -> Any:
 
 
 @app.command()
-def init() -> None:
-    """Initialize a new hive in the current directory."""
-    from hive.daemon.setup import initialize_hive
+def init(
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Skip prompts; use quick-start defaults (CI-safe)",
+    ),
+    secure: bool = typer.Option(
+        False,
+        "--secure",
+        help="Apply the package-shipped secure config template after init",
+    ),
+    profiles: str = typer.Option(
+        "",
+        "--profiles",
+        "-p",
+        help="Comma-separated profiles to recommend for hive start",
+    ),
+) -> None:
+    """Initialize a new hive (guided first-run wizard on TTY)."""
+    from hive.cli.wizard import run_init_wizard
 
-    hive_dir = Path.cwd() / ".hive"
-    if hive_dir.exists():
-        console.print("[dim]Hive already initialized.[/dim]")
-        return
-    initialize_hive()
-    console.print("[green]✓ Hive initialized.[/green] Run `hive start` to bring agents alive.")
+    run_init_wizard(
+        yes=yes,
+        secure=secure,
+        profiles=profiles or None,
+        console=console,
+    )
 
 
 @app.command()
@@ -1197,6 +1218,11 @@ def config(
     effective: bool = typer.Option(False, "--effective", help="Show effective config (disk + env)"),
     persisted: bool = typer.Option(False, "--persisted", help="Show persisted YAML only"),
     live: bool = typer.Option(False, "--live", help="Show API process/embedded-daemon config"),
+    explain: bool = typer.Option(
+        False,
+        "--explain",
+        help="List config sections, or explain a key/section path",
+    ),
     secure_template: bool = typer.Option(
         False,
         "--secure-template",
@@ -1211,10 +1237,17 @@ def config(
         False, "--json", help="Emit machine-readable JSON (secret values redacted)"
     ),
 ) -> None:
-    """View, set, validate, or apply secure Hive configuration."""
+    """View, set, validate, explain, or apply secure Hive configuration."""
     import yaml
 
     from hive.agents.profile import secure_config_template_path
+    from hive.cli.config_catalog import (
+        explain_payload,
+        format_explain_text,
+        format_sections_text,
+        load_effective_config,
+        sections_payload,
+    )
     from hive.config import (
         apply_config_patch,
         config_reload_summary,
@@ -1222,9 +1255,17 @@ def config(
         is_daemon_running,
     )
 
-    modes = [validate_only, effective, persisted, live, secure_template, apply_secure]
-    if sum(modes) > 1 or ((key or value) and any(modes)):
+    exclusive = [validate_only, effective, persisted, live, secure_template, apply_secure, explain]
+    if sum(exclusive) > 1:
         console.print("[red]Choose exactly one config view/action at a time.[/red]")
+        raise typer.Exit(1)
+    if (key or value) and any(
+        [validate_only, effective, persisted, live, secure_template, apply_secure]
+    ):
+        console.print("[red]Choose exactly one config view/action at a time.[/red]")
+        raise typer.Exit(1)
+    if explain and value:
+        console.print("[red]--explain does not take a value; pass a key path only.[/red]")
         raise typer.Exit(1)
 
     template_path = secure_config_template_path()
@@ -1233,6 +1274,34 @@ def config(
             emit_json({"secure_template": str(template_path)})
             return
         typer.echo(str(template_path))
+        return
+
+    if explain:
+        hive_dir = Path.cwd() / ".hive"
+        explain_dir = hive_dir if hive_dir.exists() else None
+        cfg = load_effective_config(explain_dir)
+        if not key:
+            if json_output:
+                emit_json(sections_payload())
+                return
+            console.print(format_sections_text())
+            return
+        try:
+            if json_output:
+                payload = explain_payload(key, cfg, hive_dir=explain_dir)
+                # Redact secret current values (e.g. server.api_key).
+                if "current" in payload:
+                    leaf = key.rsplit(".", 1)[-1]
+                    payload["current"] = redact_pair(leaf, payload["current"])
+                    payload["default"] = redact_pair(leaf, payload["default"])
+                emit_json(payload)
+                return
+            console.print(format_explain_text(key, cfg, hive_dir=explain_dir))
+        except KeyError:
+            if json_output:
+                emit_error(f"Unknown config path: {key}")
+            console.print(f"[red]Unknown config path: {key}[/red]")
+            raise typer.Exit(1)
         return
 
     hive_dir = Path.cwd() / ".hive"
@@ -2712,6 +2781,11 @@ def deny(
 ) -> None:
     """Deny a pending tool call. The agent sees the denial and re-plans."""
     _resolve_approval_cli(approval_id, "deny", reason or None)
+
+
+app.add_typer(plugins_app, name="plugins")
+register_backup(app)
+register_clone(app)
 
 
 agent_app = typer.Typer(

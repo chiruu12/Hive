@@ -61,6 +61,27 @@ def test_spawn_list_get_kill(client: TestClient) -> None:
     assert client.get(f"/agents/{agent_id}").json()["status"] == "dead"
 
 
+def test_clone_agent(client: TestClient) -> None:
+    spawned = client.post("/agents", json={"preset": "coder"})
+    assert spawned.status_code == 201
+    source_id = spawned.json()["agent_id"]
+
+    resp = client.post(
+        f"/agents/{source_id}/clone",
+        json={"name": "cloned", "with_memory": False, "with_goals": False},
+    )
+    assert resp.status_code == 201, resp.text
+    body = resp.json()
+    assert body["source_id"] == source_id
+    assert body["name"] == "cloned"
+    assert body["agent_id"].startswith("cloned-")
+    assert "profile" in body["copied"]
+
+    detail = client.get(f"/agents/{body['agent_id']}")
+    assert detail.status_code == 200
+    assert detail.json()["name"] == "cloned"
+
+
 def test_get_unknown_agent_404(client: TestClient) -> None:
     assert client.get("/agents/nope").status_code == 404
 
