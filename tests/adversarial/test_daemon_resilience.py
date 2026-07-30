@@ -380,3 +380,77 @@ class TestDaemonIntegrationAdversarial:
         daemon.resume()
         gate = PhaseGate(phase=CyclePhase.GOAL_PURSUIT, agent_id=agent.agent_id, cycle_num=1)
         assert await daemon.hooks.check_guards(gate) is True
+
+    @pytest.mark.asyncio
+    async def test_pause_mid_life_events_stops_further_spend(
+        self, hive_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Freeze toggled mid-batch: the in-flight event settles, later events never spend."""
+        from typing import Any
+
+        from hive.agents.profile import AgentProfile
+        from hive.models.base import BaseProvider
+        from hive.runtime.types import GenerateResult, Message
+        from hive.world.events import Choice, LifeEvent
+
+        cfg = HiveConfig()
+        cfg.economy.enabled = True
+        cfg.daemon.budget_usd = 10.0
+        set_config(cfg)
+        cfg.save(hive_dir)
+
+        events = [
+            LifeEvent(
+                event_id=f"e{i}",
+                name=f"Event {i}",
+                description="Something happened.",
+                category="financial",
+                choices=[Choice(id="accept", description="Accept it")],
+            )
+            for i in range(3)
+        ]
+
+        class _PausingProvider(BaseProvider):
+            calls = 0
+
+            def __init__(self, daemon: HiveDaemon) -> None:
+                super().__init__("mock")
+                self._daemon = daemon
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            async def generate_with_metadata(self, *a: Any, **k: Any) -> GenerateResult:
+                type(self).calls += 1
+                self._daemon.pause()
+                return GenerateResult(
+                    message=Message.assistant("1"),
+                    model="mock",
+                    input_tokens=30,
+                    output_tokens=20,
+                    cost_usd=0.05,
+                )
+
+            async def generate_structured(self, *a: Any, **k: Any) -> Any:
+                raise NotImplementedError
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store, "researcher-test0001")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        assert daemon._event_engine is not None
+        daemon._identity.load_or_create(
+            "researcher-test0001", AgentProfile(name="researcher", role="t")
+        )
+        monkeypatch.setattr(daemon._event_engine, "roll_events", lambda aid, c: events)
+        monkeypatch.setattr(
+            "hive.daemon.loop.create_runtime_provider", lambda m: _PausingProvider(daemon)
+        )
+
+        await daemon._process_life_events([agent])
+
+        # Only the first event's LLM call ran before the freeze took effect.
+        assert _PausingProvider.calls == 1
+        assert daemon.budget.spent_usd == 0.05

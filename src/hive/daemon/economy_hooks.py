@@ -20,13 +20,21 @@ logger = logging.getLogger(__name__)
 
 
 class EconomyHooks:
-    """Payday ticks and stochastic life events outside the phase system."""
+    """Payday ticks and stochastic life events outside the phase system.
+
+    Pause semantics: ``ManualPauseGuard`` only gates cycle phases, so these
+    hooks honor ``daemon._pause_guard.paused`` directly. A paused daemon skips
+    every LLM-spending call (life events) but ``process_payday`` keeps
+    running — the world tick is deterministic and never touches a provider,
+    so freezing it would stall the economy simulation without saving budget.
+    """
 
     def __init__(self, daemon: HiveDaemon, context: AgentContextCache) -> None:
         self._d = daemon
         self._ctx = context
 
     def process_payday(self, agents: list[AgentState]) -> None:
+        """Credit salaries. Runs even while paused: deterministic, no LLM spend."""
         for agent in agents:
             if self._d._ctx.world is None:
                 continue
@@ -36,6 +44,13 @@ class EconomyHooks:
 
     async def process_life_events(self, agents: list[AgentState]) -> None:
         if not self._d._event_engine or not self._d._stats:
+            return
+        # ManualPauseGuard gates cycle phases but not these hooks: a paused
+        # daemon must not burn budget on life-event LLM calls. Re-checked per
+        # event so a freeze toggled mid-batch stops further spend (the
+        # in-flight event still settles -- its work is already paid for).
+        if self._d._pause_guard.paused:
+            logger.info("Daemon paused — skipping life-event LLM calls")
             return
         # Life events fire their own LLM calls outside the phase system, so honor
         # the daemon budget kill-switch here too.
@@ -48,6 +63,8 @@ class EconomyHooks:
             events = self._d._event_engine.roll_events(agent.agent_id, self._d._cycle_count)
 
             for event in events:
+                if self._d._pause_guard.paused:
+                    return
                 if self._d._budget_exceeded or self._d._budget.is_exceeded():
                     return
                 prompt = self._d._event_engine.format_event_prompt(event)

@@ -518,6 +518,111 @@ class TestDaemonBudgetIntegration:
         assert daemon.budget.spent_usd == 0.0
 
     @pytest.mark.asyncio
+    async def test_life_events_skipped_while_daemon_paused(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A paused daemon must not spend on life-event LLM calls; resume restores them."""
+        from typing import Any
+
+        from hive.models.base import BaseProvider
+        from hive.runtime.types import GenerateResult, Message
+        from hive.world.events import Choice, LifeEvent
+
+        cfg = HiveConfig()
+        cfg.economy.enabled = True
+        cfg.daemon.budget_usd = 10.0
+        set_config(cfg)
+
+        hive = tmp_path / ".hive"
+        hive.mkdir()
+        (hive / "sessions").mkdir()
+        (hive / "workspaces").mkdir()
+        cfg.save(hive)
+
+        class _CountingProvider(BaseProvider):
+            calls = 0
+
+            def __init__(self) -> None:
+                super().__init__("mock")
+
+            @property
+            def available(self) -> bool:
+                return True
+
+            async def generate_with_metadata(self, *a: Any, **k: Any) -> GenerateResult:
+                type(self).calls += 1
+                return GenerateResult(
+                    message=Message.assistant("1"),
+                    model="mock",
+                    input_tokens=30,
+                    output_tokens=20,
+                    cost_usd=0.05,
+                )
+
+            async def generate_structured(self, *a: Any, **k: Any) -> Any:
+                raise NotImplementedError
+
+        daemon = HiveDaemon(hive, heartbeat=0, logs_dir=tmp_path / "logs")
+        assert daemon._event_engine is not None
+        await daemon._store.initialize()
+        agent = AgentState(agent_id="a1", name="ada", role="t", model="m", status=AgentStatus.IDLE)
+        await daemon._store.save_agent(agent)
+        daemon._identity.load_or_create("a1", AgentProfile(name="ada", role="t"))
+
+        event = LifeEvent(
+            event_id="loss",
+            name="Big Loss",
+            description="You lost big.",
+            category="financial",
+            choices=[Choice(id="accept", description="Accept it")],
+        )
+        monkeypatch.setattr(daemon._event_engine, "roll_events", lambda aid, c: [event])
+        monkeypatch.setattr(
+            "hive.daemon.loop.create_runtime_provider", lambda m: _CountingProvider()
+        )
+
+        daemon.pause()
+        await daemon._process_life_events([agent])
+        assert _CountingProvider.calls == 0
+        assert daemon.budget.spent_usd == 0.0
+        assert daemon.budget.reserved_usd == 0.0
+
+        daemon.resume()
+        await daemon._process_life_events([agent])
+        assert _CountingProvider.calls == 1
+        assert daemon.budget.spent_usd == 0.05
+
+    @pytest.mark.asyncio
+    async def test_payday_continues_while_daemon_paused(self, tmp_path: Path) -> None:
+        """Payday is a deterministic world tick (no LLM) — pause must not freeze it."""
+        cfg = HiveConfig()
+        cfg.economy.enabled = True
+        cfg.daemon.budget_usd = 10.0
+        set_config(cfg)
+
+        hive = tmp_path / ".hive"
+        hive.mkdir()
+        (hive / "sessions").mkdir()
+        (hive / "workspaces").mkdir()
+        cfg.save(hive)
+
+        daemon = HiveDaemon(hive, heartbeat=0, logs_dir=tmp_path / "logs")
+        await daemon._store.initialize()
+        agent = AgentState(agent_id="a1", name="ada", role="t", model="m", status=AgentStatus.IDLE)
+        await daemon._store.save_agent(agent)
+
+        world = daemon._ctx.world
+        assert world is not None
+        job = next(j for j in world.available_jobs() if not j.required_skills)
+        world.apply_job("a1", job.job_id)
+        balance_before = world.get_finances("a1").balance
+
+        daemon.pause()
+        daemon._process_payday([agent])
+
+        assert world.get_finances("a1").balance == balance_before + job.salary
+
+    @pytest.mark.asyncio
     async def test_goal_generation_records_spend(self, tmp_path: Path, monkeypatch) -> None:
         """Existence-loop goal generation increments BudgetTracker spend."""
         from typing import Any

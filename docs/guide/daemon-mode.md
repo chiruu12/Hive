@@ -67,6 +67,12 @@ remain paused across daemon restarts until explicitly resumed.
 you can freeze the daemon while individual agents remain `idle`, or pause agents
 while the daemon heartbeat continues for others.
 
+Economy hooks honor the freeze selectively: a paused daemon skips life-event
+LLM calls (re-checked per event, so a mid-batch freeze stops further spend),
+while the payday world tick keeps running — it is deterministic and makes no
+provider calls, so freezing it would stall the economy simulation without
+saving budget. The budget kill-switch still applies on top of pause.
+
 The same operations are available over REST: per-agent
 (`POST /agents/{id}/pause`, `/resume`), daemon freeze (`POST /daemon/pause`,
 `/resume` when `hive serve --with-daemon`), and budget (`GET /budget`,
