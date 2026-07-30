@@ -599,6 +599,7 @@ def status(
     json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
 ) -> None:
     """Show who's alive, suffering levels, current goals."""
+    from hive.agents.state import AgentState
     from hive.memory.store import HiveStore
 
     hive_dir = Path.cwd() / ".hive"
@@ -609,10 +610,15 @@ def status(
         raise typer.Exit(1)
 
     store = HiveStore(hive_dir / "hive.db")
-    agents = asyncio.run(store.list_agents())
+
+    async def _fetch_status_data() -> tuple[list[AgentState], dict[str, str]]:
+        agents = await store.list_agents()
+        goals_map = await store.get_active_goals_map()
+        return agents, goals_map
+
+    agents, goals_map = asyncio.run(_fetch_status_data())
 
     if json_output:
-        goals_map = asyncio.run(store.get_active_goals_map())
         emit_json(
             {
                 "agents": [
@@ -656,8 +662,8 @@ def status(
     }
 
     for a in agents:
-        goal = asyncio.run(store.get_active_goal(a.agent_id))
-        goal_text = goal["objective"][:40] if goal else "-"
+        objective = goals_map.get(a.agent_id)
+        goal_text = objective[:40] if objective is not None else "-"
         status_val = a.status.value if hasattr(a.status, "value") else a.status
         styled = status_styles.get(status_val, status_val)
         name_display = f"[sub] {a.name}" if a.spawned_by else a.name
@@ -944,6 +950,7 @@ def watch(
     async def _build_dashboard() -> Layout:
         agents = await store.list_agents()
         alive = [a for a in agents if a.is_alive()]
+        goals_map = await store.get_active_goals_map()
 
         agent_table = Table(box=None, show_edge=False, pad_edge=False)
         agent_table.add_column("Agent", style="cyan", width=18)
@@ -961,8 +968,8 @@ def watch(
         }
 
         for a in alive:
-            goal = await store.get_active_goal(a.agent_id)
-            goal_text = goal["objective"][:35] if goal else "-"
+            objective = goals_map.get(a.agent_id)
+            goal_text = objective[:35] if objective is not None else "-"
             sv = a.status.value if hasattr(a.status, "value") else a.status
             styled = status_styles.get(sv, sv)
             name_display = a.name

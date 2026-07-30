@@ -100,9 +100,9 @@ class TestStatus:
 
         result = runner.invoke(app, ["status"])
         assert result.exit_code == 0
-        # Rich wraps the cell at spaces; squash whitespace before checking the cut.
-        # 40 chars = 8 "word"s; the 9th (chars 41-45) must be truncated away.
-        squashed = "".join(result.output.split())
+        # Rich wraps the cell at spaces; drop whitespace and box borders so the
+        # wrapped goal text is contiguous. 40 chars = 8 "word"s; the 9th must be cut.
+        squashed = "".join(result.output.split()).replace("│", "")
         assert "word" * 8 in squashed
         assert "word" * 9 not in squashed
 
