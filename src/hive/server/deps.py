@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -14,6 +14,7 @@ from hive.agents.state import AgentState
 from hive.config import HiveConfig
 from hive.errors import AgentNotFoundError
 from hive.memory.store import HiveStore
+from hive.server.event_stream import EventBus
 
 if TYPE_CHECKING:
     from hive.daemon.loop import HiveDaemon
@@ -121,6 +122,9 @@ class ServerContext:
     config: HiveConfig
     sessions: SessionService
     daemon: HiveDaemon | None = None
+    # Fan-out bus for the lifecycle SSE feed (routes/events.py). Always present,
+    # even with daemon=None, so the stream endpoint works in API-only mode.
+    event_bus: EventBus = field(default_factory=EventBus)
 
 
 def get_context(request: Request) -> ServerContext:

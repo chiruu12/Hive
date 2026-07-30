@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from hive.agents.profile import AgentProfile, resolve_profiles_dir
 from hive.agents.state import AgentState, AgentStatus
 from hive.server.deps import ServerContext, get_context, resolve_agent_id
+from hive.server.event_stream import DaemonEvent
 from hive.server.schemas import (
     AgentSummary,
     NudgeRequest,
@@ -47,6 +48,15 @@ async def spawn_agent(
         workspace=str(ctx.hive_dir / "workspaces" / agent_id),
     )
     await ctx.store.save_agent(state)
+    ctx.event_bus.publish(
+        DaemonEvent.now(
+            "agent_spawned",
+            agent_id=agent_id,
+            name=profile.name,
+            role=profile.role,
+            model=profile.model,
+        )
+    )
     return SpawnResponse(agent_id=agent_id)
 
 
@@ -114,6 +124,7 @@ async def update_agent(
 async def kill_agent(agent_id: str, ctx: ServerContext = Depends(get_context)) -> None:
     resolved = await resolve_agent_id(ctx.store, agent_id)
     await ctx.store.update_agent_status(resolved, AgentStatus.DEAD)
+    ctx.event_bus.publish(DaemonEvent.now("agent_killed", agent_id=resolved))
 
 
 @router.post("/{agent_id}/nudge", status_code=202)
@@ -134,6 +145,7 @@ async def pause_agent(agent_id: str, ctx: ServerContext = Depends(get_context)) 
     """Pause an agent so the daemon skips it until resumed."""
     resolved = await resolve_agent_id(ctx.store, agent_id)
     await ctx.store.update_agent_status(resolved, AgentStatus.PAUSED)
+    ctx.event_bus.publish(DaemonEvent.now("agent_paused", agent_id=resolved))
     return {"agent_id": resolved, "status": "paused"}
 
 
@@ -148,6 +160,7 @@ async def resume_agent(agent_id: str, ctx: ServerContext = Depends(get_context))
     if a.status != AgentStatus.PAUSED:
         raise HTTPException(status_code=409, detail=f"agent is {a.status.value}, not paused")
     await ctx.store.update_agent_status(resolved, AgentStatus.IDLE)
+    ctx.event_bus.publish(DaemonEvent.now("agent_resumed", agent_id=resolved))
     return {"agent_id": resolved, "status": "idle"}
 
 
