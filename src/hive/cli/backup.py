@@ -246,7 +246,14 @@ class _BytesReader:
 
 
 def _safe_members(tar: tarfile.TarFile) -> Iterable[tarfile.TarInfo]:
-    """Yield members that cannot escape the extract root (path traversal)."""
+    """Yield members that cannot escape the extract root (path traversal).
+
+    Rejects absolute paths, ``..`` segments, symlink/hardlink members, and
+    special files (devices, FIFOs, etc.). Only regular files and directories
+    are allowed. Link members are unsafe even when the member name itself is
+    relative: on Python 3.11 the ``filter="data"`` extract path is unavailable,
+    and an unfiltered extract can follow a crafted ``linkname`` outside the root.
+    """
     for member in tar.getmembers():
         name = member.name
         if name.startswith("/") or name.startswith("\\"):
@@ -255,6 +262,10 @@ def _safe_members(tar: tarfile.TarFile) -> Iterable[tarfile.TarInfo]:
         parts = Path(name).parts
         if ".." in parts:
             raise BackupError(f"Unsafe relative path in archive: {name}")
+        if member.issym() or member.islnk():
+            raise BackupError(f"Unsafe link member in archive: {name}")
+        if not (member.isreg() or member.isdir()):
+            raise BackupError(f"Unsafe special member in archive: {name}")
         yield member
 
 
@@ -284,8 +295,7 @@ def read_manifest(archive: Path) -> dict[str, Any]:
         raise BackupError("Invalid manifest: expected a JSON object")
     if manifest.get("format") != FORMAT_NAME:
         raise BackupError(
-            f"Unsupported archive format: {manifest.get('format')!r} "
-            f"(expected {FORMAT_NAME!r})"
+            f"Unsupported archive format: {manifest.get('format')!r} (expected {FORMAT_NAME!r})"
         )
     version = manifest.get("version")
     if not isinstance(version, int) or version < 1:
@@ -329,43 +339,61 @@ def restore_backup(
     manifest = validate_archive(archive)
 
     if target_hive.exists() and any(target_hive.iterdir()) and not force:
-        raise BackupError(
-            f"Target {target_hive} already exists. Pass --force to overwrite."
-        )
+        raise BackupError(f"Target {target_hive} already exists. Pass --force to overwrite.")
 
     with tempfile.TemporaryDirectory(prefix="hive-restore-") as tmp:
         tmp_path = Path(tmp)
         extract_root = tmp_path / "extract"
         extract_root.mkdir()
         with tarfile.open(archive, "r:gz") as tar:
-            # Path traversal already rejected in ``_safe_members``. Prefer
-            # filter="data" on 3.12+ to silence the 3.14 extraction warning.
+            # Path traversal / link members already rejected in ``_safe_members``.
+            # Prefer filter="data" on 3.12+ (defense in depth + silences 3.14
+            # extraction warning). Map extract failures to BackupError so
+            # operators get a stable CLI error instead of a traceback.
             for member in _safe_members(tar):
                 try:
-                    tar.extract(member, path=extract_root, filter="data")
-                except TypeError:
-                    tar.extract(member, path=extract_root)
+                    try:
+                        tar.extract(member, path=extract_root, filter="data")
+                    except TypeError:
+                        tar.extract(member, path=extract_root)
+                except (tarfile.TarError, OSError) as exc:
+                    raise BackupError(
+                        f"Failed to extract archive member {member.name}: {exc}"
+                    ) from exc
 
         data_dir = extract_root / DATA_PREFIX
         if not data_dir.is_dir():
             raise BackupError("Archive missing data/ directory after extract")
 
-        if target_hive.exists():
-            shutil.rmtree(target_hive)
-        target_hive.mkdir(parents=True, exist_ok=True)
-
-        for child in data_dir.iterdir():
-            dest = target_hive / child.name
-            if child.is_dir():
-                shutil.copytree(child, dest)
-            else:
-                shutil.copy2(child, dest)
+        # Stage beside the target so replace is same-filesystem rename, then
+        # swap: move aside any existing .hive and promote the stage. On failure
+        # after the move-aside, put the old tree back.
+        staging = target_root / ".hive.__restore__"
+        old_hive = target_root / ".hive.__old__"
+        if staging.exists():
+            shutil.rmtree(staging)
+        if old_hive.exists():
+            shutil.rmtree(old_hive)
+        shutil.copytree(data_dir, staging)
 
         # Never restore a live PID lock from an archive (should already be excluded).
         for runtime in ("daemon.pid", "daemon.paused"):
-            stale = target_hive / runtime
+            stale = staging / runtime
             if stale.exists():
                 stale.unlink()
+
+        if target_hive.exists():
+            target_hive.rename(old_hive)
+        try:
+            staging.rename(target_hive)
+        except OSError:
+            if old_hive.exists() and not target_hive.exists():
+                old_hive.rename(target_hive)
+            if staging.exists():
+                shutil.rmtree(staging, ignore_errors=True)
+            raise
+        if old_hive.exists():
+            shutil.rmtree(old_hive)
 
         logs_src = extract_root / "logs"
         if logs_src.is_dir() and any(logs_src.iterdir()):
@@ -499,9 +527,7 @@ def cmd_restore(
     """Extract a hive backup archive into .hive/."""
     target_root = (target or Path.cwd()).expanduser().resolve()
     target_hive = target_root / ".hive"
-    forced_daemon = _refuse_if_daemon_running(
-        target_hive, force=force, json_output=json_output
-    )
+    forced_daemon = _refuse_if_daemon_running(target_hive, force=force, json_output=json_output)
 
     try:
         result = restore_backup(archive, target_root, force=force)

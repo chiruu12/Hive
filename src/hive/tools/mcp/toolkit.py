@@ -3,18 +3,73 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from hive.errors import MCPConnectionError, require_dependency
 from hive.tools.base import Tool, Toolkit
+from hive.tools.url_safety import validate_url
 
 logger = logging.getLogger(__name__)
 
 #: Transports supported for remote (URL-based) MCP servers.
 REMOTE_TRANSPORTS = ("sse", "streamable_http")
+
+
+def _require_safe_remote_url(url: str) -> None:
+    """Reject SSRF-prone remote MCP URLs before opening a transport.
+
+    Non-loopback targets must pass :func:`hive.tools.url_safety.validate_url`.
+    Loopback (``localhost`` / ``127.0.0.0/8`` / ``::1``) is allowed so local
+    MCP servers keep working; httpx clients use ``follow_redirects=False`` so a
+    public URL cannot bounce onto metadata or private addresses.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(
+            f"Blocked: only http/https MCP URLs are allowed (got '{parsed.scheme or 'none'}')."
+        )
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Blocked: MCP URL has no host.")
+    lowered = host.lower()
+    if lowered == "localhost":
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    # Allow only true loopback literals (not other RFC1918 / link-local).
+    # IPv4-mapped forms are deferred to validate_url so mapped metadata stays blocked.
+    if ip is not None and ip.version == 4 and ip.is_loopback:
+        return
+    if ip is not None and ip.version == 6 and ip == ipaddress.IPv6Address("::1"):
+        return
+    error, validated_ip = validate_url(url)
+    if error or not validated_ip:
+        raise ValueError(error or "Blocked: MCP URL failed SSRF validation.")
+
+
+def _sse_httpx_client_factory(
+    headers: dict[str, str] | None = None,
+    timeout: Any = None,
+    auth: Any = None,
+) -> Any:
+    """httpx client factory for SSE: never follow redirects blindly."""
+    import httpx2
+
+    kwargs: dict[str, Any] = {"follow_redirects": False}
+    if headers is not None:
+        kwargs["headers"] = headers
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if auth is not None:
+        kwargs["auth"] = auth
+    return httpx2.AsyncClient(**kwargs)
 
 
 def _task_cancellation_requested() -> bool:
@@ -117,6 +172,7 @@ class MCPToolkit(Toolkit):
             timeout: HTTP timeout in seconds for regular operations.
             sse_read_timeout: Timeout in seconds for SSE read operations.
         """
+        _require_safe_remote_url(url)
         require_dependency("mcp", "mcp")
         from mcp.client.sse import sse_client
 
@@ -125,6 +181,7 @@ class MCPToolkit(Toolkit):
             headers=headers,
             timeout=timeout,
             sse_read_timeout=sse_read_timeout,
+            httpx_client_factory=_sse_httpx_client_factory,
         )
         return await cls._connect(transport, server_name=url)
 
@@ -147,16 +204,19 @@ class MCPToolkit(Toolkit):
             timeout: HTTP timeout in seconds for regular operations.
             sse_read_timeout: Timeout in seconds for streaming read operations.
         """
+        _require_safe_remote_url(url)
         require_dependency("mcp", "mcp")
-        import httpx
+        import httpx2
         from mcp.client.streamable_http import streamable_http_client
 
-        # mcp 1.27+ applies headers/timeouts via a caller-provided httpx client;
+        # mcp 1.27+ applies headers/timeouts via a caller-provided httpx2 client;
         # the toolkit owns its lifecycle through the shared exit stack.
-        client = httpx.AsyncClient(
+        # Do not follow redirects: each hop would need its own SSRF check, and
+        # the MCP SDK does not expose a per-hop validator.
+        client = httpx2.AsyncClient(
             headers=headers,
-            timeout=httpx.Timeout(timeout, read=sse_read_timeout),
-            follow_redirects=True,
+            timeout=httpx2.Timeout(timeout, read=sse_read_timeout),
+            follow_redirects=False,
         )
         transport = streamable_http_client(url, http_client=client)
         return await cls._connect(transport, server_name=url, extra_resources=[client])

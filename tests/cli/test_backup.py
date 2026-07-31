@@ -122,3 +122,127 @@ class TestBackupCLI:
         runner.invoke(app, ["backup", str(archive)])
         result = runner.invoke(app, ["restore", str(archive), "--json"])
         assert result.exit_code == 1
+
+
+class TestBackupArchiveSafety:
+    def test_restore_rejects_symlink_members(self, in_tmp_cwd: Path) -> None:
+        """Symlink members must fail closed (Python 3.11 has no tar data filter)."""
+        import io
+
+        from hive.cli.backup import (
+            DATA_PREFIX,
+            FORMAT_NAME,
+            FORMAT_VERSION,
+            MANIFEST_NAME,
+            BackupError,
+            restore_backup,
+        )
+
+        archive = in_tmp_cwd / "evil.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            cfg = b"daemon: {}\n"
+            info = tarfile.TarInfo(f"{DATA_PREFIX}/config.yaml")
+            info.size = len(cfg)
+            tar.addfile(info, io.BytesIO(cfg))
+            link = tarfile.TarInfo(f"{DATA_PREFIX}/escape")
+            link.type = tarfile.SYMTYPE
+            link.linkname = "../../outside"
+            tar.addfile(link)
+            manifest = {
+                "format": FORMAT_NAME,
+                "version": FORMAT_VERSION,
+                "entries": [],
+                "include_logs": False,
+                "include_workspaces": False,
+            }
+            body = json.dumps(manifest).encode()
+            minfo = tarfile.TarInfo(MANIFEST_NAME)
+            minfo.size = len(body)
+            tar.addfile(minfo, io.BytesIO(body))
+
+        target = in_tmp_cwd / "victim"
+        target.mkdir()
+        with pytest.raises(BackupError, match="Unsafe link member"):
+            restore_backup(archive, target, force=True)
+        assert not (target / ".hive").exists()
+
+    def test_restore_rejects_hardlink_members(self, in_tmp_cwd: Path) -> None:
+        import io
+
+        from hive.cli.backup import (
+            DATA_PREFIX,
+            FORMAT_NAME,
+            FORMAT_VERSION,
+            MANIFEST_NAME,
+            BackupError,
+            restore_backup,
+        )
+
+        archive = in_tmp_cwd / "evil-hardlink.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            cfg = b"daemon: {}\n"
+            info = tarfile.TarInfo(f"{DATA_PREFIX}/config.yaml")
+            info.size = len(cfg)
+            tar.addfile(info, io.BytesIO(cfg))
+            link = tarfile.TarInfo(f"{DATA_PREFIX}/hard")
+            link.type = tarfile.LNKTYPE
+            link.linkname = f"{DATA_PREFIX}/config.yaml"
+            tar.addfile(link)
+            body = json.dumps(
+                {
+                    "format": FORMAT_NAME,
+                    "version": FORMAT_VERSION,
+                    "entries": [],
+                    "include_logs": False,
+                    "include_workspaces": False,
+                }
+            ).encode()
+            minfo = tarfile.TarInfo(MANIFEST_NAME)
+            minfo.size = len(body)
+            tar.addfile(minfo, io.BytesIO(body))
+
+        target = in_tmp_cwd / "victim-hl"
+        target.mkdir()
+        with pytest.raises(BackupError, match="Unsafe link member"):
+            restore_backup(archive, target, force=True)
+        assert not (target / ".hive").exists()
+
+    def test_restore_rejects_device_members(self, in_tmp_cwd: Path) -> None:
+        import io
+
+        from hive.cli.backup import (
+            DATA_PREFIX,
+            FORMAT_NAME,
+            FORMAT_VERSION,
+            MANIFEST_NAME,
+            BackupError,
+            restore_backup,
+        )
+
+        archive = in_tmp_cwd / "evil-dev.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            cfg = b"daemon: {}\n"
+            info = tarfile.TarInfo(f"{DATA_PREFIX}/config.yaml")
+            info.size = len(cfg)
+            tar.addfile(info, io.BytesIO(cfg))
+            dev = tarfile.TarInfo(f"{DATA_PREFIX}/evildev")
+            dev.type = tarfile.CHRTYPE
+            tar.addfile(dev)
+            body = json.dumps(
+                {
+                    "format": FORMAT_NAME,
+                    "version": FORMAT_VERSION,
+                    "entries": [],
+                    "include_logs": False,
+                    "include_workspaces": False,
+                }
+            ).encode()
+            minfo = tarfile.TarInfo(MANIFEST_NAME)
+            minfo.size = len(body)
+            tar.addfile(minfo, io.BytesIO(body))
+
+        target = in_tmp_cwd / "victim-dev"
+        target.mkdir()
+        with pytest.raises(BackupError, match="Unsafe special member"):
+            restore_backup(archive, target, force=True)
+        assert not (target / ".hive").exists()

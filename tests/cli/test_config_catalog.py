@@ -207,6 +207,18 @@ class TestExplainCli:
         data = _json_stdout(result)
         assert data["current"] == REDACTED
 
+    def test_explain_text_redacts_api_key(self, in_tmp_cwd: Path) -> None:
+        from hive.cli.jsonio import REDACTED
+
+        _init(in_tmp_cwd)
+        cfg = HiveConfig.load(in_tmp_cwd / ".hive")
+        cfg.server.api_key = "super-secret-key"
+        cfg.save(in_tmp_cwd / ".hive")
+        result = runner.invoke(app, ["config", "--explain", "server.api_key"])
+        assert result.exit_code == 0, result.output
+        assert "super-secret-key" not in result.output
+        assert REDACTED in result.output
+
     def test_explain_json_unknown(self, in_tmp_cwd: Path) -> None:
         result = runner.invoke(app, ["config", "--explain", "nope.missing", "--json"])
         assert result.exit_code == 1

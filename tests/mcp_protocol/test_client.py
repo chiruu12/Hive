@@ -13,7 +13,27 @@ import pytest
 from hive.errors import HiveError, MCPConnectionError
 from hive.tools import Tool
 from hive.tools.mcp import MCPToolkit
-from hive.tools.mcp.toolkit import _select_cause, _unwrap_exception_group
+from hive.tools.mcp.toolkit import (
+    _require_safe_remote_url,
+    _select_cause,
+    _sse_httpx_client_factory,
+    _unwrap_exception_group,
+)
+
+
+@pytest.fixture(autouse=True)
+def _allow_unit_test_mcp_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unit tests use ``http://x.test/...`` placeholders; keep real SSRF elsewhere."""
+
+    def _guard(url: str) -> None:
+        if "://x.test" in url or url.startswith("http://x.test"):
+            return
+        _require_safe_remote_url(url)
+
+    monkeypatch.setattr(
+        "hive.tools.mcp.toolkit._require_safe_remote_url",
+        _guard,
+    )
 
 
 def _make_mcp_tool(
@@ -387,6 +407,7 @@ class TestFromSSE:
             headers=headers,
             timeout=12.0,
             sse_read_timeout=42.0,
+            httpx_client_factory=_sse_httpx_client_factory,
         )
 
 
@@ -429,6 +450,7 @@ class TestFromStreamableHTTP:
         assert client.headers["authorization"] == "Bearer tok-123"
         assert client.timeout.connect == 45.0
         assert client.timeout.read == 90.0
+        assert client.follow_redirects is False
 
         await toolkit.close()
         # The toolkit owns the client's lifecycle.

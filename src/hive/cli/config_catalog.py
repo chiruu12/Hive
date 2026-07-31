@@ -20,6 +20,7 @@ import yaml
 from pydantic import BaseModel
 from pydantic.fields import FieldInfo
 
+from hive.cli.jsonio import redact_pair
 from hive.config import (
     HiveConfig,
     env_override_for_path,
@@ -366,7 +367,9 @@ def format_explain_text(
                 lines.append(f"    {desc}")
         return "\n".join(lines)
 
-    current = current_value(cfg, resolved.path)
+    leaf = resolved.path.rsplit(".", 1)[-1]
+    current = redact_pair(leaf, current_value(cfg, resolved.path))
+    default = redact_pair(leaf, resolved.default)
     env = resolved.env_override or "(none)"
     desc = resolved.description or "(none)"
     src = value_source(resolved.path, hive_dir)
@@ -375,7 +378,7 @@ def format_explain_text(
             resolved.path,
             "",
             f"  Current:       {current!r}",
-            f"  Default:       {resolved.default!r}",
+            f"  Default:       {default!r}",
             f"  Source:        {src}",
             f"  Type:          {resolved.type_name}",
             f"  Description:   {desc}",

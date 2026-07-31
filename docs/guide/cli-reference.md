@@ -316,17 +316,22 @@ hive migrate ./my-hive.tar.gz --json
 Backup/restore refuse a live daemon unless `--force` is set. After restore,
 run `hive doctor` then `hive start`.
 
-`--json` emits a `checks` array (`name`, `status`, `message`, `fix` per
-check) plus a `summary` of counts. Exit codes: `0` all ok, `1` any `fail`,
-`2` warnings only.
+`--json` exits `0` on success and emits an action payload (`ok`, `action`,
+`archive`, `entries`, include flags, and `forced`). Restore/migrate also
+include `target` and `next_steps`. Failures exit `1` with
+`{"error", "exit_code"}` on stderr (same as other scripting commands).
 
 ```json
 {
-  "checks": [
-    {"name": "Python version", "status": "ok", "message": "3.12.3", "fix": ""},
-    {"name": "Server API key", "status": "warn", "message": "...", "fix": "Set HIVE_API_KEY"}
-  ],
-  "summary": {"ok": 9, "warn": 1, "fail": 0, "total": 10}
+  "ok": true,
+  "action": "backup",
+  "archive": "/path/to/hive-backup-20260731-120000.tar.gz",
+  "hive_dir": "/path/to/.hive",
+  "entries": ["data/hive.db", "data/config.yaml"],
+  "include_logs": false,
+  "include_workspaces": false,
+  "bytes": 12345,
+  "forced": false
 }
 ```
 
