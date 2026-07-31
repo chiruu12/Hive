@@ -60,7 +60,7 @@ def _sse_httpx_client_factory(
     auth: Any = None,
 ) -> Any:
     """httpx client factory for SSE: never follow redirects blindly."""
-    import httpx2
+    import httpx
 
     kwargs: dict[str, Any] = {"follow_redirects": False}
     if headers is not None:
@@ -69,7 +69,7 @@ def _sse_httpx_client_factory(
         kwargs["timeout"] = timeout
     if auth is not None:
         kwargs["auth"] = auth
-    return httpx2.AsyncClient(**kwargs)
+    return httpx.AsyncClient(**kwargs)
 
 
 def _task_cancellation_requested() -> bool:
@@ -206,16 +206,16 @@ class MCPToolkit(Toolkit):
         """
         _require_safe_remote_url(url)
         require_dependency("mcp", "mcp")
-        import httpx2
+        import httpx
         from mcp.client.streamable_http import streamable_http_client
 
-        # mcp 1.27+ applies headers/timeouts via a caller-provided httpx2 client;
+        # mcp 1.27+ applies headers/timeouts via a caller-provided httpx client;
         # the toolkit owns its lifecycle through the shared exit stack.
         # Do not follow redirects: each hop would need its own SSRF check, and
         # the MCP SDK does not expose a per-hop validator.
-        client = httpx2.AsyncClient(
+        client = httpx.AsyncClient(
             headers=headers,
-            timeout=httpx2.Timeout(timeout, read=sse_read_timeout),
+            timeout=httpx.Timeout(timeout, read=sse_read_timeout),
             follow_redirects=False,
         )
         transport = streamable_http_client(url, http_client=client)

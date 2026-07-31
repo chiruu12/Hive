@@ -257,9 +257,12 @@ non-incremental progress indicator.
 `GET /events/stream` is a daemon-wide, long-lived feed of lifecycle events --
 point an operator dashboard at it to watch agents in real time (distinct from
 `/agents/{id}/tasks/stream`, which carries token deltas for a single task run).
-It works in both server modes: with `--with-daemon` every daemon hook flows to
-the stream, and in stateless API-only mode the REST lifecycle events
-(`agent_spawned`, `agent_killed`, `agent_paused`, `agent_resumed`) still flow.
+It shares the same API-key trust domain as the rest of the control plane
+(`X-Hive-Key` / `server.api_key`): treat the firehose as full-lifecycle operator
+access, not a public feed. It works in both server modes: with `--with-daemon`
+every daemon hook flows to the stream, and in stateless API-only mode the REST
+lifecycle events (`agent_spawned`, `agent_killed`, `agent_paused`,
+`agent_resumed`) still flow.
 
 ```bash
 curl -N -H "X-Hive-Key: $HIVE_API_KEY" localhost:8000/events/stream
