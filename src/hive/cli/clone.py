@@ -108,14 +108,37 @@ def _copy_memory(hive_dir: Path, source_id: str, dest_id: str) -> bool:
     return True
 
 
+def _order_goals_parents_first(goals: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order goals so parents precede children (ignores ``created_at``).
+
+    ``list_agent_goals`` returns ``created_at DESC``; reversing that is not a
+    reliable parents-first order when timestamps are odd or backdated. Walk
+    the ``parent_goal_id`` dependency graph instead.
+    """
+    by_id = {g["goal_id"]: g for g in goals}
+    remaining = set(by_id)
+    ordered: list[dict[str, Any]] = []
+    while remaining:
+        ready = sorted(
+            gid for gid in remaining if by_id[gid].get("parent_goal_id") not in remaining
+        )
+        if not ready:
+            # Cycle / self-parent: emit deterministically and continue.
+            ready = sorted(remaining)
+        for gid in ready:
+            ordered.append(by_id[gid])
+            remaining.remove(gid)
+    return ordered
+
+
 async def _copy_goals(store: HiveStore, source_id: str, dest_id: str) -> int:
     goals = await store.list_agent_goals(source_id, limit=1000)
     if not goals:
         return 0
-    # Remap parent pointers within the copied set.
+    # Remap parent pointers within the copied set; insert parents before children.
     id_map = {g["goal_id"]: f"goal-{uuid4().hex[:12]}" for g in goals}
     copied = 0
-    for goal in reversed(goals):  # parents first when sorted by created_at DESC
+    for goal in _order_goals_parents_first(goals):
         old_id = goal["goal_id"]
         new_id = id_map[old_id]
         parent = goal.get("parent_goal_id")
@@ -294,9 +317,7 @@ def cmd_clone(
         emit_json(payload)
         raise typer.Exit(EXIT_OK)
 
-    console.print(
-        f"[green]✓ Cloned[/green] {result.source_id} → {result.name} ({result.agent_id})"
-    )
+    console.print(f"[green]✓ Cloned[/green] {result.source_id} → {result.name} ({result.agent_id})")
     console.print(f"[dim]Copied: {', '.join(result.copied)}[/dim]")
 
 

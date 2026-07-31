@@ -26,6 +26,82 @@ class PluginValidationError(ValueError):
     """Raised when a plugin violates the configured loading policy."""
 
 
+def _split_hash_pin(
+    entry: str,
+    errors: list[str],
+) -> tuple[str | None, str | None]:
+    """Split ``name:sha256=<hex>``; malformed pins are policy errors.
+
+    A pin that cannot be parsed must never silently downgrade to an
+    unpinned entry, so malformed pins reject the whole policy.
+    """
+    if ":sha256=" not in entry.lower():
+        return entry, None
+    match = _HASH_PIN_RE.match(entry)
+    if match is None:
+        errors.append(
+            f"invalid plugin allowlist hash pin {entry!r}; use name:sha256=<64 lowercase hex>"
+        )
+        return None, None
+    return match.group("name"), match.group("digest").lower()
+
+
+def parse_plugin_allowlist(
+    allowlist: list[str] | None,
+    *,
+    enabled: bool = True,
+) -> tuple[dict[str, str | None] | None, list[str]]:
+    """Normalize filename/stem entries and optional ``:sha256=`` pins.
+
+    Returns a stem -> pinned-digest (or None) mapping plus policy errors.
+    Any invalid entry (including a malformed hash pin) is a policy error:
+    an enabled loader refuses to import anything until the policy is fixed.
+    An enabled loader with an empty allowlist is also a policy error --
+    "load everything" is never an implicit mode.
+
+    Shared by :class:`PluginLoader` and CLI inventory so list/validate never
+    treat a pin the daemon would refuse as allowlisted.
+    """
+    if not allowlist:
+        if enabled:
+            return None, [
+                "plugins.allowlist is empty; refusing to load any plugins "
+                "(fail closed). Name each trusted file by filename or "
+                "stem, optionally pinned as name:sha256=<hex>"
+            ]
+        return None, []
+
+    normalized: dict[str, str | None] = {}
+    errors: list[str] = []
+    for entry in allowlist:
+        name_part, digest = _split_hash_pin(entry, errors)
+        if name_part is None:
+            continue
+        if (
+            not name_part
+            or name_part != name_part.strip()
+            or "/" in name_part
+            or "\\" in name_part
+            or name_part in {".", ".."}
+        ):
+            errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
+            continue
+        stem = name_part[:-3] if name_part.endswith(".py") else name_part
+        if not stem:
+            errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
+            continue
+        if stem.startswith("_"):
+            errors.append(
+                f"invalid plugin allowlist entry {entry!r}; underscore-prefixed plugins are ignored"
+            )
+            continue
+        if stem in normalized:
+            errors.append(f"duplicate plugin allowlist entry for {stem!r}")
+            continue
+        normalized[stem] = digest
+    return normalized, errors
+
+
 class PluginLoader:
     """Scan directories for Python files that export Toolkit subclasses.
 
@@ -52,7 +128,7 @@ class PluginLoader:
         self._dirs = plugin_dirs
         self._enabled = enabled
         self._strict = strict
-        self._allowlist, self._policy_errors = self._prepare_allowlist(allowlist, enabled=enabled)
+        self._allowlist, self._policy_errors = parse_plugin_allowlist(allowlist, enabled=enabled)
         self._loaded: dict[str, type[Toolkit]] = {}
         self._loaded_modules: dict[str, Path] = {}
         self._seen_files: set[Path] = set()
@@ -106,79 +182,6 @@ class PluginLoader:
             return list(self._policy_errors)
         _, errors = self._collect_candidates(report_skips=False)
         return errors
-
-    def _prepare_allowlist(
-        self,
-        allowlist: list[str] | None,
-        *,
-        enabled: bool,
-    ) -> tuple[dict[str, str | None] | None, list[str]]:
-        """Normalize filename/stem entries and optional ``:sha256=`` pins.
-
-        Returns a stem -> pinned-digest (or None) mapping. Any invalid policy
-        fails closed: the loader refuses to import anything until the policy
-        is fixed. An enabled loader with an empty allowlist is a policy error
-        -- "load everything" is never an implicit mode.
-        """
-        if not allowlist:
-            if enabled:
-                return None, [
-                    "plugins.allowlist is empty; refusing to load any plugins "
-                    "(fail closed). Name each trusted file by filename or "
-                    "stem, optionally pinned as name:sha256=<hex>"
-                ]
-            return None, []
-
-        normalized: dict[str, str | None] = {}
-        errors: list[str] = []
-        for entry in allowlist:
-            name_part, digest = self._split_hash_pin(entry, errors)
-            if name_part is None:
-                continue
-            if (
-                not name_part
-                or name_part != name_part.strip()
-                or "/" in name_part
-                or "\\" in name_part
-                or name_part in {".", ".."}
-            ):
-                errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
-                continue
-            stem = name_part[:-3] if name_part.endswith(".py") else name_part
-            if not stem:
-                errors.append(f"invalid plugin allowlist entry {entry!r}; use a filename or stem")
-                continue
-            if stem.startswith("_"):
-                errors.append(
-                    f"invalid plugin allowlist entry {entry!r}; "
-                    "underscore-prefixed plugins are ignored"
-                )
-                continue
-            if stem in normalized:
-                errors.append(f"duplicate plugin allowlist entry for {stem!r}")
-                continue
-            normalized[stem] = digest
-        return normalized, errors
-
-    @staticmethod
-    def _split_hash_pin(
-        entry: str,
-        errors: list[str],
-    ) -> tuple[str | None, str | None]:
-        """Split ``name:sha256=<hex>``; malformed pins are policy errors.
-
-        A pin that cannot be parsed must never silently downgrade to an
-        unpinned entry, so malformed pins reject the whole policy.
-        """
-        if ":sha256=" not in entry.lower():
-            return entry, None
-        match = _HASH_PIN_RE.match(entry)
-        if match is None:
-            errors.append(
-                f"invalid plugin allowlist hash pin {entry!r}; use name:sha256=<64 lowercase hex>"
-            )
-            return None, None
-        return match.group("name"), match.group("digest").lower()
 
     def _matches_allowlist(self, path: Path) -> bool:
         if self._allowlist is None:

@@ -131,19 +131,20 @@ def _load_plugins_config(hive_dir: Path) -> Any:
 
 
 def _allowlist_stems(allowlist: list[str]) -> dict[str, str | None]:
-    """Map stem -> optional sha256 pin (best-effort; ignores malformed pins)."""
-    mapping: dict[str, str | None] = {}
-    for entry in allowlist:
-        lower = entry.lower()
-        if ":sha256=" in lower:
-            name_part, _, digest = entry.partition(":sha256=")
-            if not digest:
-                name_part, _, digest = entry.partition(":SHA256=")
-            stem = name_part[:-3] if name_part.endswith(".py") else name_part
-            mapping[stem] = digest.lower() if len(digest) == 64 else digest.lower() or None
-        else:
-            stem = entry[:-3] if entry.endswith(".py") else entry
-            mapping.setdefault(stem, None)
+    """Map stem -> optional sha256 pin using loader fail-closed pin rules.
+
+    Malformed ``:sha256=`` pins (and other invalid entries) are policy errors
+    for :class:`~hive.runtime.plugin_loader.PluginLoader`; when the policy is
+    invalid the daemon loads nothing, so inventory must not mark stems as
+    allowlisted from a best-effort parse.
+    """
+    from hive.runtime.plugin_loader import parse_plugin_allowlist
+
+    # enabled=False avoids treating an empty allowlist as an error here; list
+    # only needs the stem map. Any parse/policy error fail-closes the map.
+    mapping, errors = parse_plugin_allowlist(allowlist, enabled=False)
+    if mapping is None or errors:
+        return {}
     return mapping
 
 

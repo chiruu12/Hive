@@ -6,12 +6,13 @@ import asyncio
 import json
 from pathlib import Path
 
+import aiosqlite
 import pytest
 from typer.testing import CliRunner
 
 from hive.agents.identity import AgentIdentity, IdentityManager
 from hive.agents.state import AgentState, AgentStatus
-from hive.cli.clone import CloneOptions, clone_agent
+from hive.cli.clone import CloneOptions, _order_goals_parents_first, clone_agent
 from hive.cli.main import app
 from hive.memory.store import HiveStore
 
@@ -30,8 +31,7 @@ def _init(cwd: Path) -> Path:
     profile_dir = cwd / "profiles"
     profile_dir.mkdir(exist_ok=True)
     (profile_dir / "coder.yaml").write_text(
-        'name: coder\nrole: "Test agent"\nmodel: claude-haiku-4-5\n'
-        "autonomy: high\nmax_steps: 5\n"
+        'name: coder\nrole: "Test agent"\nmodel: claude-haiku-4-5\nautonomy: high\nmax_steps: 5\n'
     )
     return cwd / ".hive"
 
@@ -81,6 +81,91 @@ async def _seed_agent(hive_dir: Path) -> str:
         + "\n"
     )
     return agent_id
+
+
+class TestGoalRemapOrder:
+    def test_order_goals_parents_first_ignores_created_at(self) -> None:
+        # Child timestamp older than parent — reversed(created_at DESC) would
+        # emit the child first; dependency order must still put the parent first.
+        goals = [
+            {
+                "goal_id": "goal-parent",
+                "parent_goal_id": None,
+                "created_at": "2025-06-01T00:00:00+00:00",
+                "objective": "Parent",
+            },
+            {
+                "goal_id": "goal-child",
+                "parent_goal_id": "goal-parent",
+                "created_at": "2020-01-01T00:00:00+00:00",
+                "objective": "Child",
+            },
+        ]
+        # Newest-first (list_agent_goals order), then the old reversed() heuristic.
+        newest_first = sorted(goals, key=lambda g: g["created_at"], reverse=True)
+        assert [g["goal_id"] for g in reversed(newest_first)] == [
+            "goal-child",
+            "goal-parent",
+        ]
+        ordered = _order_goals_parents_first(newest_first)
+        assert [g["goal_id"] for g in ordered] == ["goal-parent", "goal-child"]
+
+    def test_clone_remaps_parent_with_odd_timestamps(self, in_tmp_cwd: Path) -> None:
+        hive = _init(in_tmp_cwd)
+        source_id = asyncio.run(_seed_agent(hive))
+
+        async def _seed_odd_parent_child() -> None:
+            store = HiveStore(hive / "hive.db")
+            await store.initialize()
+            # Child row first (older wall clock), parent second — odd vs tree order.
+            await store.save_goal(
+                "goal-child",
+                source_id,
+                "Child work",
+                priority=3,
+                parent_goal_id="goal-parent",
+            )
+            await store.save_goal(
+                "goal-parent",
+                source_id,
+                "Parent work",
+                priority=2,
+            )
+            async with aiosqlite.connect(hive / "hive.db") as db:
+                await db.execute(
+                    "UPDATE goals SET created_at = ? WHERE goal_id = ?",
+                    ("2020-01-01T00:00:00+00:00", "goal-child"),
+                )
+                await db.execute(
+                    "UPDATE goals SET created_at = ? WHERE goal_id = ?",
+                    ("2025-01-01T00:00:00+00:00", "goal-parent"),
+                )
+                await db.commit()
+
+        asyncio.run(_seed_odd_parent_child())
+        result = asyncio.run(
+            clone_agent(
+                hive,
+                source_id,
+                "tree",
+                CloneOptions(with_goals=True),
+            )
+        )
+        store = HiveStore(hive / "hive.db")
+
+        async def _check() -> None:
+            goals = await store.list_agent_goals(result.agent_id, limit=20)
+            by_objective = {g["objective"]: g for g in goals}
+            assert "Parent work" in by_objective
+            assert "Child work" in by_objective
+            parent = by_objective["Parent work"]
+            child = by_objective["Child work"]
+            assert parent["parent_goal_id"] is None
+            assert child["parent_goal_id"] == parent["goal_id"]
+            assert child["goal_id"] != "goal-child"
+            assert parent["goal_id"] != "goal-parent"
+
+        asyncio.run(_check())
 
 
 class TestCloneHelpers:

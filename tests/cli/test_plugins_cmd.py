@@ -91,6 +91,25 @@ class TestPluginsList:
         assert data["plugins"][0]["sha256"] == digest
         assert data["plugins"][0]["allowlisted"] is False
 
+    def test_list_malformed_pin_not_allowlisted(self, in_tmp_cwd: Path) -> None:
+        """CLI must not mark a stem allowlisted when the pin is loader-invalid."""
+        hive = _init(in_tmp_cwd)
+        plugins = hive / "plugins"
+        plugins.mkdir()
+        (plugins / "demo.py").write_text(
+            "from hive import Toolkit, tool\n\nclass DemoToolkit(Toolkit):\n    pass\n"
+        )
+        _write_config(
+            hive,
+            "plugins:\n  enabled: false\n  allowlist:\n    - demo:sha256=not-a-valid-digest\n",
+        )
+        result = runner.invoke(app, ["plugins", "list", "--json"])
+        assert result.exit_code == 0
+        data = json.loads(result.output)
+        assert data["plugins"][0]["name"] == "demo"
+        assert data["plugins"][0]["allowlisted"] is False
+        assert data["plugins"][0]["pinned"] is False
+
 
 class TestPluginsValidate:
     def test_validate_disabled_ok(self, in_tmp_cwd: Path) -> None:
@@ -129,6 +148,24 @@ class TestPluginsValidate:
         data = json.loads(result.output)
         assert data["status"] == "warn"
         assert any("sha256-pinned" in w for w in data["warnings"])
+
+    def test_validate_malformed_pin_fails(self, in_tmp_cwd: Path) -> None:
+        hive = _init(in_tmp_cwd)
+        plugins = hive / "plugins"
+        plugins.mkdir()
+        (plugins / "demo.py").write_text(
+            "from hive import Toolkit, tool\n\nclass DemoToolkit(Toolkit):\n    pass\n"
+        )
+        _write_config(
+            hive,
+            "plugins:\n  enabled: true\n  allowlist:\n    - demo:sha256=xyz\n",
+        )
+        result = runner.invoke(app, ["plugins", "validate", "--json"])
+        assert result.exit_code == 1
+        data = json.loads(result.output)
+        assert data["status"] == "fail"
+        assert any("hash pin" in e for e in data["errors"])
+        assert data["plugins"][0]["allowlisted"] is False
 
     def test_validate_does_not_import_plugin(self, in_tmp_cwd: Path) -> None:
         hive = _init(in_tmp_cwd)
