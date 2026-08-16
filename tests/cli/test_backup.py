@@ -108,9 +108,7 @@ class TestBackupCLI:
         runner.invoke(app, ["backup", str(archive)])
         target = in_tmp_cwd / "host-b"
         target.mkdir()
-        result = runner.invoke(
-            app, ["migrate", str(archive), "--target", str(target), "--json"]
-        )
+        result = runner.invoke(app, ["migrate", str(archive), "--target", str(target), "--json"])
         assert result.exit_code == 0, result.output
         payload = json.loads(result.output)
         assert payload["action"] == "migrate"
