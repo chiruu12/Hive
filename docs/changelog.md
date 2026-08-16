@@ -40,6 +40,9 @@ approval defaults remain opt-in; plugin OS sandbox (#42) is still design-only.
   payday world tick continues; mid-batch freeze stops further spend.
 - **Cycle ceremony integrity**: pursuit/generation always pair `phase_exit`
   with `phase_enter` on early return / cancel.
+- **Partial clones**: a failed memory/goal/identity copy now rolls the whole
+  clone back (agent row, journals, memory dir, identity file) and raises
+  `CloneError`, instead of leaving a profile-only agent the daemon would run.
 
 ## [0.6.3] -- 2026-07-31
 

@@ -200,6 +200,30 @@ def _copy_identity(hive_dir: Path, source_id: str, dest_id: str) -> bool:
     return True
 
 
+async def _rollback_clone(store: HiveStore, hive_dir: Path, dest_id: str) -> None:
+    """Undo a partially written clone. Best effort: never mask the original error.
+
+    Deleting the agent row cascades to its goals; the copied directories and the
+    identity file are outside the DB, so they are removed here.
+    """
+    for path in (
+        hive_dir / "journals" / dest_id,
+        hive_dir / "memory" / dest_id,
+    ):
+        try:
+            shutil.rmtree(path)
+        except OSError:
+            pass
+    try:
+        (hive_dir / "identity" / f"{dest_id}.json").unlink()
+    except OSError:
+        pass
+    try:
+        await store.delete_agent(dest_id)
+    except Exception:
+        pass
+
+
 async def clone_agent(
     hive_dir: Path,
     source_ref: str,
@@ -229,17 +253,25 @@ async def clone_agent(
     )
     await store.save_agent(state)
 
+    # The copies below touch disk and the DB after the agent row exists. Without
+    # a rollback, an IO/DB failure here leaves a profile-only agent the daemon
+    # will still schedule, and each retry mints a fresh agent_id -- so partial
+    # clones accumulate. Undo the whole clone instead.
     copied: list[str] = ["profile"]
-    if _copy_notepad(hive_dir, source.agent_id, agent_id):
-        copied.append("notepad")
-    if opts.with_memory and _copy_memory(hive_dir, source.agent_id, agent_id):
-        copied.append("memory")
-    if opts.with_goals:
-        n = await _copy_goals(store, source.agent_id, agent_id)
-        if n:
-            copied.append("goals")
-    if opts.with_identity and _copy_identity(hive_dir, source.agent_id, agent_id):
-        copied.append("identity")
+    try:
+        if _copy_notepad(hive_dir, source.agent_id, agent_id):
+            copied.append("notepad")
+        if opts.with_memory and _copy_memory(hive_dir, source.agent_id, agent_id):
+            copied.append("memory")
+        if opts.with_goals:
+            n = await _copy_goals(store, source.agent_id, agent_id)
+            if n:
+                copied.append("goals")
+        if opts.with_identity and _copy_identity(hive_dir, source.agent_id, agent_id):
+            copied.append("identity")
+    except Exception as exc:
+        await _rollback_clone(store, hive_dir, agent_id)
+        raise CloneError(f"Clone failed while copying state: {exc}") from exc
 
     return CloneResult(
         source_id=source.agent_id,

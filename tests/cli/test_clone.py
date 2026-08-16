@@ -12,7 +12,12 @@ from typer.testing import CliRunner
 
 from hive.agents.identity import AgentIdentity, IdentityManager
 from hive.agents.state import AgentState, AgentStatus
-from hive.cli.clone import CloneOptions, _order_goals_parents_first, clone_agent
+from hive.cli.clone import (
+    CloneError,
+    CloneOptions,
+    _order_goals_parents_first,
+    clone_agent,
+)
 from hive.cli.main import app
 from hive.memory.store import HiveStore
 
@@ -229,3 +234,59 @@ class TestCloneCLI:
         result = runner.invoke(app, ["clone", "a", "b"])
         assert result.exit_code == 1
         assert "init" in result.output.lower()
+
+
+class TestCloneRollback:
+    """A failure partway through the copies must not leave a half-built agent."""
+
+    def test_identity_copy_failure_rolls_back(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hive = _init(in_tmp_cwd)
+        source_id = asyncio.run(_seed_agent(hive))
+
+        def boom(*args: object, **kwargs: object) -> bool:
+            raise OSError("disk full")
+
+        monkeypatch.setattr("hive.cli.clone._copy_identity", boom)
+
+        with pytest.raises(CloneError):
+            asyncio.run(
+                clone_agent(
+                    hive,
+                    source_id,
+                    "dave",
+                    CloneOptions(with_memory=True, with_goals=True, with_identity=True),
+                )
+            )
+
+        async def _surviving_clones() -> list[str]:
+            store = HiveStore(hive / "hive.db")
+            await store.initialize()
+            return [a.agent_id for a in await store.list_agents() if a.name == "dave"]
+
+        assert asyncio.run(_surviving_clones()) == []
+        # On-disk artifacts copied before the failure are gone too.
+        assert not list((hive / "journals").glob("dave-*"))
+        assert not list((hive / "memory").glob("dave-*"))
+
+    def test_goal_copy_failure_leaves_no_orphan_goals(
+        self, in_tmp_cwd: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        hive = _init(in_tmp_cwd)
+        source_id = asyncio.run(_seed_agent(hive))
+
+        async def boom(*args: object, **kwargs: object) -> int:
+            raise RuntimeError("db gone")
+
+        monkeypatch.setattr("hive.cli.clone._copy_goals", boom)
+
+        with pytest.raises(CloneError):
+            asyncio.run(clone_agent(hive, source_id, "dave", CloneOptions(with_goals=True)))
+
+        async def _clone_count() -> int:
+            store = HiveStore(hive / "hive.db")
+            await store.initialize()
+            return len([a for a in await store.list_agents() if a.name == "dave"])
+
+        assert asyncio.run(_clone_count()) == 0
