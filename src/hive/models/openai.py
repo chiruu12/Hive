@@ -118,6 +118,75 @@ class OpenAI(BaseProvider):
         )
         self._health_cache: bool | None = None
         self._health_cache_time: float = 0.0
+        # This endpoint's parameter dialect, learned from its own refusals.
+        #
+        # "OpenAI-compatible" is a family of dialects, not a spec. Groq and LM
+        # Studio take `max_tokens` and any temperature; OpenAI's gpt-5.x line
+        # rejects `max_tokens` outright and requires `max_completion_tokens`,
+        # and rejects any temperature but the default. Both refusals are 400s
+        # that name the offending parameter, so the endpoint is asked rather
+        # than guessed at from the model name: the dialect belongs to whatever
+        # an operator pointed this client at, and a name is not a reliable way
+        # to find out. Defaults are what every endpoint here accepted before
+        # gpt-5.x, so an unchanged deployment sends an unchanged payload.
+        self._token_param = "max_tokens"
+        self._send_temperature = True
+
+    def _learn_dialect(self, exc: Exception) -> bool:
+        """Learn this endpoint's dialect from its refusal. True if something changed.
+
+        Returning False is the important half: it means the caller should raise
+        rather than retry, so an ordinary 400 does not become three of them.
+
+        Matching is on the parameter name the server itself names, not on a
+        status code and not on the model. The messages are specific enough to
+        be worth reading: OpenAI answers "Unsupported parameter: 'max_tokens'
+        is not supported with this model. Use 'max_completion_tokens' instead"
+        and "Unsupported value: 'temperature' does not support 0 with this
+        model". Anything else falls through and raises.
+        """
+        msg = str(exc)
+        low = msg.lower()
+        changed = False
+        if "max_completion_tokens" in msg and self._token_param != "max_completion_tokens":
+            self._token_param = "max_completion_tokens"
+            changed = True
+        if "'temperature'" in low and "unsupported" in low and self._send_temperature:
+            # Dropped rather than set to the endpoint's default. Sending the
+            # value it says it wants is a guess about a number; omitting the
+            # key lets the server apply whatever its default actually is.
+            self._send_temperature = False
+            changed = True
+        if changed:
+            logger.info(
+                "Model %s: adopting endpoint dialect (%s%s)",
+                self._model,
+                self._token_param,
+                "" if self._send_temperature else ", no temperature",
+            )
+        return changed
+
+    def _dialect_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """Shape one request payload for what this endpoint has been shown to take."""
+        shaped = dict(kwargs)
+        if self._token_param != "max_tokens" and "max_tokens" in shaped:
+            shaped[self._token_param] = shaped.pop("max_tokens")
+        if not self._send_temperature:
+            shaped.pop("temperature", None)
+        return shaped
+
+    async def _create(self, **kwargs: Any) -> Any:
+        """One completions.create, adopting the endpoint's dialect once on refusal."""
+        shaped = self._dialect_kwargs(kwargs)
+        try:
+            return await self._retry_with_backoff(self._client.chat.completions.create, **shaped)
+        except Exception as e:
+            if self._learn_dialect(e):
+                return await self._retry_with_backoff(
+                    self._client.chat.completions.create,
+                    **self._dialect_kwargs(kwargs),
+                )
+            raise
 
     # --- Tier presets ---
 
@@ -196,9 +265,7 @@ class OpenAI(BaseProvider):
             kwargs["tools"] = tools_to_openai(tools)
 
         try:
-            response = await self._retry_with_backoff(
-                self._client.chat.completions.create, **kwargs
-            )
+            response = await self._create(**kwargs)
         except Exception as e:
             # Recover only the no-tools case this targets: a tool_use_failed on a request
             # that *did* offer tools (e.g. a malformed schema) is a real error, so re-raise.
@@ -248,9 +315,7 @@ class OpenAI(BaseProvider):
             "temperature": temperature,
         }
         try:
-            response = await self._retry_with_backoff(
-                self._client.chat.completions.create, **kwargs
-            )
+            response = await self._create(**kwargs)
         except Exception:
             logger.warning(
                 "No-tools recovery retry for model %s failed; returning empty text",
@@ -309,7 +374,7 @@ class OpenAI(BaseProvider):
         # over text). Anything after that, or with tools offered, re-raises.
         yielded_text = False
         try:
-            stream = await self._client.chat.completions.create(**kwargs)
+            stream = await self._create(**kwargs)
             async for event in self._consume_stream(stream, t0):
                 if event.type == StreamEventType.TEXT:
                     yielded_text = True
@@ -332,7 +397,7 @@ class OpenAI(BaseProvider):
         }
         recovered_text: list[str] = []
         try:
-            stream = await self._client.chat.completions.create(**recovery_kwargs)
+            stream = await self._create(**recovery_kwargs)
             async for event in self._consume_stream(stream, t0):
                 if event.type == StreamEventType.TEXT and event.text:
                     recovered_text.append(event.text)
@@ -440,9 +505,7 @@ class OpenAI(BaseProvider):
         }
 
         try:
-            response = await self._retry_with_backoff(
-                self._client.chat.completions.create, **kwargs
-            )
+            response = await self._create(**kwargs)
         except Exception as e:
             if _is_response_format_unsupported(e):
                 logger.info(
