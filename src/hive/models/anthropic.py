@@ -36,6 +36,54 @@ class Anthropic(BaseProvider):
         super().__init__(model, key)
         self._client = anthropic.AsyncAnthropic(api_key=key)
         self._has_key = bool(key)
+        # This endpoint's parameter dialect, learned from its own refusals.
+        # The Claude 5 family rejects `temperature` outright with a 400 that
+        # names the parameter. The dialect belongs to whatever endpoint the
+        # operator pointed this key at, so it is asked rather than guessed
+        # from the model name. Default is what every model here accepted
+        # before 5.x, so an unchanged deployment sends an unchanged payload.
+        self._send_temperature = True
+
+    def _learn_dialect(self, exc: Exception) -> bool:
+        """Adopt this endpoint's dialect from its refusal. True if it changed.
+
+        Returning False matters as much as True: it means the caller should
+        raise rather than retry, so an ordinary error does not become two of
+        them. Matching is on the parameter the server itself names in the
+        message ("Unsupported parameter: 'temperature' ..."), never on the
+        model name.
+        """
+        msg = str(exc)
+        low = msg.lower()
+        changed = False
+        if "'temperature'" in low and "unsupported" in low and self._send_temperature:
+            # Dropped rather than set to a guessed value: omitting the key
+            # lets the server apply its own default.
+            self._send_temperature = False
+            changed = True
+        if changed:
+            logger.info(
+                "Anthropic %s: adopting endpoint dialect (%s)",
+                self._model,
+                "no temperature",
+            )
+        return changed
+
+    async def _create(self, **kwargs: Any) -> Any:
+        """One messages.create, adopting the endpoint's dialect once on refusal."""
+        try:
+            return await self._retry_with_backoff(self._client.messages.create, **kwargs)
+        except Exception as e:
+            if self._learn_dialect(e):
+                return await self._retry_with_backoff(
+                    self._client.messages.create, **self._without_temperature(kwargs)
+                )
+            raise
+
+    def _without_temperature(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        shaped = dict(kwargs)
+        shaped.pop("temperature", None)
+        return shaped
 
     # --- Tier presets ---
 
@@ -76,8 +124,9 @@ class Anthropic(BaseProvider):
             "model": self._model,
             "messages": api_messages,
             "max_tokens": max_tokens,
-            "temperature": temperature,
         }
+        if self._send_temperature:
+            kwargs["temperature"] = temperature
         if system:
             kwargs["system"] = system
         if tools:
@@ -101,7 +150,7 @@ class Anthropic(BaseProvider):
         kwargs = self._build_request(messages, tools, temperature, max_tokens)
         t0 = time.time()
 
-        response = await self._retry_with_backoff(self._client.messages.create, **kwargs)
+        response = await self._create(**kwargs)
         duration_ms = int((time.time() - t0) * 1000)
 
         input_tokens = response.usage.input_tokens
@@ -132,11 +181,22 @@ class Anthropic(BaseProvider):
         kwargs = self._build_request(messages, tools, temperature, max_tokens)
         t0 = time.time()
 
-        async with self._client.messages.stream(**kwargs) as stream:
-            async for text in stream.text_stream:
-                if text:
-                    yield StreamEvent(type=StreamEventType.TEXT, text=text)
-            final = await stream.get_final_message()
+        try:
+            async with self._client.messages.stream(**kwargs) as stream:
+                async for text in stream.text_stream:
+                    if text:
+                        yield StreamEvent(type=StreamEventType.TEXT, text=text)
+                final = await stream.get_final_message()
+        except Exception as e:
+            if not self._learn_dialect(e):
+                raise
+            # Dialect adopted; one retry on the shaped request. A 400 lands
+            # before any tokens stream, so nothing is replayed.
+            async with self._client.messages.stream(**self._without_temperature(kwargs)) as stream:
+                async for text in stream.text_stream:
+                    if text:
+                        yield StreamEvent(type=StreamEventType.TEXT, text=text)
+                final = await stream.get_final_message()
 
         duration_ms = int((time.time() - t0) * 1000)
         input_tokens = final.usage.input_tokens
@@ -170,7 +230,6 @@ class Anthropic(BaseProvider):
             "model": self._model,
             "messages": api_messages,
             "max_tokens": max_tokens,
-            "temperature": temperature,
             "tools": [
                 {
                     "name": "structured_output",
@@ -180,10 +239,12 @@ class Anthropic(BaseProvider):
             ],
             "tool_choice": {"type": "tool", "name": "structured_output"},
         }
+        if self._send_temperature:
+            kwargs["temperature"] = temperature
         if system:
             kwargs["system"] = system
 
-        response = await self._retry_with_backoff(self._client.messages.create, **kwargs)
+        response = await self._create(**kwargs)
         duration_ms = int((time.time() - t0) * 1000)
 
         input_tokens = response.usage.input_tokens
