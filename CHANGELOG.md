@@ -2,6 +2,101 @@
 
 ## [Unreleased]
 
+## [0.6.4] — 2026-07-31
+
+Daemon robustness, operator CLI surfaces, and enhancement tracks that landed
+on the hardening branch after 0.6.3. Package version is **0.6.4**; 0.6.3 was
+never cut as a separate PyPI release (see the 0.6.3 section below for that
+train's notes). Guardrails / approval defaults remain opt-in; true plugin OS
+sandbox (#42) is still design-only.
+
+### Added
+- **Operator CLI batch** — interactive `hive init` wizard (`--yes` /
+  `--secure` / `--profiles`), `hive config --explain` (section catalog and
+  per-key detail), `hive plugins list|validate|new`, `hive backup` /
+  `restore` / `migrate`, and `hive clone` (plus REST clone) so operators can
+  set up, inspect, and move hive state without ad-hoc scripts.
+- **CLI `--json` output + exit codes** — `status`, `doctor`, `budget`,
+  `config`, `runs`, and `approvals` emit stable JSON with secret redaction;
+  exit codes are `0` success, `1` error, `2` action-needed.
+- **MCP SSE / Streamable HTTP client** — `MCPToolkit` connects to remote MCP
+  servers via SSE and Streamable HTTP (`from_sse`, `from_streamable_http`,
+  `from_url`) with custom headers, timeouts, and url-based config entries
+  alongside stdio.
+- **OpenTelemetry / OTLP export** — optional daemon lifecycle spans and
+  metrics (`ObservabilityConfig`: `otel_enabled`, endpoint, service name,
+  interval); fire-and-forget so export failures never break cycles; graceful
+  when `opentelemetry-sdk` is missing.
+- **Daemon event SSE stream** — `GET /events/stream` fans out cycle / goal /
+  suffering / agent lifecycle events with per-client backpressure, API-key
+  auth, and a 30s heartbeat (works with and without `--with-daemon`).
+- **LiteLLM / OpenAI-tools adapter** — `HiveToolAdapter` converts Hive
+  toolkits to OpenAI function-calling format; optional `[compat]` extra for
+  a thin LiteLLM provider wrapper.
+- **Product demos** — offline `coding-team`, `hitl`, and `mcp` demos on
+  `ScriptedProvider` (no API keys), registered in the demo registry.
+- **Property-based tests** — Hypothesis suite covering shell containment,
+  URL/SSRF, config merge, and agent resolve (dev-only; excludable via
+  `-m "not property"`).
+- **Cycle phase / isolation test harness** — LIFO phase enter/exit recorder,
+  nine-row `run_guarded` status matrix, and architecture guards (import DAG,
+  pause/budget wiring, fail-closed semantics) locking daemon-loop contracts.
+
+### Fixed
+- **CLI status/watch N+1** — both commands use the existing
+  `get_active_goals_map()` batch query (constant queries per refresh) with
+  byte-identical table/JSON output.
+- **Heartbeat stop/wake robustness** — `_sleep_or_wake()` always cancels and
+  reaps the sleep task; wake reasons are logged; unretrieved wake-source
+  exceptions are consumed; dead `TimeoutError` branch removed.
+- **Paused daemon stops life-event LLM spend** — `EconomyHooks` checks the
+  pause guard at entry and per event so freeze skips LLM-spending life-event
+  work while payday world ticks continue; mid-batch freeze stops further
+  spend.
+- **Cycle ceremony integrity** — pursuit/generation wrap `phase_exit` in
+  `try`/`finally` so early returns (waiting approval, reserve fail, budget
+  exceeded, schedule fire, cancel) always pair with `phase_enter`.
+
+## [0.6.3] — 2026-07-31
+
+Hardening follow-on after 0.6.2: docs consolidation, plugin loader C+, and
+residual safety polish. Documented here even though no separate 0.6.3 PyPI
+tag was published; the work ships in 0.6.4.
+
+### Security
+- **Plugin loader C+** — when plugins are enabled, an empty allowlist is
+  fail-closed (loads nothing); allowlist entries accept `name:sha256=<hex>`
+  content pins; world-writable plugin directories are rejected; `hive doctor`
+  audits weak allowlists. True OS sandbox remains deferred (#42); design is
+  in `docs/plans/plugin-sandbox-design.md`.
+- **`read_clipboard` sensitive-pattern warning** — clipboard content is
+  scanned for credential-looking patterns (private key blocks; AWS, OpenAI /
+  Anthropic, GitHub, Slack, Google, and Hugging Face tokens; JWTs; and
+  `key=value`-style secrets). Matches prepend a warning to the tool result
+  and log the pattern names — never the content. Warn-only: the clipboard
+  text is still returned. The 10 KB truncation cap is unchanged.
+- **Docs catch-up for M2/M3** — the hardening guide's audit table now
+  reflects reality: delegated goals and `schedule_goal` objectives have
+  passed through inter-agent INPUT guardrails since 0.6.2 (implementation,
+  wiring, and adversarial tests were already shipped; only the doc rows were
+  stale).
+
+### Added
+- **Canonical hardening guide** — `docs/hardening-guide.md` is the security
+  entry point; duplicative `hardening-spec.md` removed; the 2026-07-22 audit
+  is marked as a point-in-time snapshot.
+- **Size-based run-log rotation** — new `retention.log_max_bytes` /
+  `retention.log_max_files` knobs rotate any run-log JSONL stream
+  (`tools.jsonl`, `goals.jsonl`, ...) to `<name>.1`, `<name>.2`, ... once it
+  reaches the byte cap, keeping the configured number of generations.
+  Default `0` keeps rotation off (no behavior change); applied when the
+  daemon constructs its log writer, so changes are restart-required.
+- **`agent.py` extraction prep** — characterization tests and an extraction
+  map lock public `Agent` seams ahead of a possible 0.7.0 split (no runtime
+  behavior change).
+
+## [0.6.2] — 2026-07-30
+
 ### Security
 - **Agent shell commands no longer see your API keys** — `shell_exec` now
   scrubs credential-looking environment variables (`*_API_KEY`, `*_TOKEN`,
@@ -12,6 +107,12 @@
   true` if your agents legitimately need those variables.
 
 ### Added
+- **Crisis hysteresis (no cooldown)** — agents enter crisis when suffering load reaches
+  `threshold_crisis` and stay latched until load drops below `threshold_dominant`,
+  preventing rapid oscillation from repeatedly force-resetting stressor history.
+  After `crisis_reset_after` consecutive latched crisis cycles, suffering still
+  force-resets; there is no post-reset cooldown. Legacy `threshold_crisis_exit` and
+  `crisis_reset_cooldown` config keys are ignored for backward compatibility.
 - **Opt-in API-key auth for the REST server** — set `server.api_key` (or
   `HIVE_API_KEY`) and every route except `/healthz` and the static UI/docs
   shells requires a matching `X-Hive-Key` header (constant-time comparison).
@@ -31,11 +132,11 @@
   fresh session. Default 0 = never expire.
 - **Tiered shell allowlist** — the restricted shell's commands are now split
   into safe file/text utilities and dev commands (interpreters, package
-  managers, VCS, network tools). Dev commands stay enabled by default;
-  `ShellToolkit(allow_dev_commands=False)` or
-  `tools.shell_allow_dev_commands: false` confines an untrusted agent to the
-  safe tier. The docs now state plainly that with dev commands enabled the
-  workspace jail is advisory, not a security boundary.
+  managers, VCS, network tools). Dev commands are **off by default**;
+  `ShellToolkit(allow_dev_commands=True)` or
+  `tools.shell_allow_dev_commands: true` re-enables them. The docs state
+  plainly that with dev commands enabled the workspace jail is advisory,
+  not a security boundary.
 - **File toolkit size caps** — `file_read`/`file_edit` refuse files larger
   than 10 MB (checked via `stat` before reading, so a multi-GB file can no
   longer be pulled into memory) and `file_write`/`file_edit` refuse oversized

@@ -47,10 +47,10 @@ src/hive/
 │   ├── a2a_patterns.py # A2APattern ABC + 5 built-in patterns
 │   ├── registry.py   # PatternRegistry, InteractionPatternRegistry
 │   ├── base.py       # Participant protocol, InteractionPattern ABC
-│   ├── exchange.py   # ExchangeRunner -- lightweight orchestrator
-│   ├── runner.py     # ScenarioRunner -- end-to-end scenario execution
+│   ├── exchange.py   # ExchangeRunner -- Participant orchestrator (SDK path)
+│   ├── runner.py     # ScenarioRunner -- AgentSlot eval / scoring path
 │   ├── presets.py    # Pre-built ExchangeConfig factories
-│   └── patterns/     # round_table, pairs, freeform
+│   └── patterns/     # round_table, pairs, freeform (shared freeform address parser)
 ├── memory/           # Persistence layer
 │   ├── store.py      # HiveStore -- SQLite via aiosqlite
 │   ├── events.py     # EventLog -- JSONL append-only event stream
@@ -223,15 +223,21 @@ All config lives in `.hive/config.yaml` and env vars.
 | `tools` | `shell_allow_dev_commands` | `bool` | `false` | Allow python/git/curl etc. in the restricted shell (opt-in; these can escape the workspace jail) |
 | `tools` | `file_max_read_bytes` | `int` | `10000000` | Refuse file reads larger than this |
 | `tools` | `file_max_write_bytes` | `int` | `10000000` | Refuse file writes larger than this |
-| `tools` | `sub_agent_toolkits` | `list[str] \| null` | `null` | Toolkit allowlist for spawned sub-agents; `null` uses the secure built-in default (excludes shell, git, delegation, schedule, orchestrator, plugins, world). Parent agents always get the full set. |
+| `tools` | `sub_agent_toolkits` | `list[str] \| null` | `null` | Toolkit allowlist for spawned sub-agents; `null` uses the secure built-in default (excludes shell, git, delegation, schedule, orchestrator, plugins, world, and `sub_agents` so children cannot spawn further). Parent agents always get the full set. |
 | `plugins` | `enabled` | `bool` | `false` | Load plugin toolkits from `.hive/plugins/` (off by default; agents can write plugin files that hot-load with full process privileges) |
-| `plugins` | `allowlist` | `list[str]` | `[]` | Only load these plugin filenames/stems; empty = all |
+| `plugins` | `allowlist` | `list[str]` | `[]` | Only load these plugin filenames/stems (optional `name:sha256=<hex>` byte pins); required non-empty when `enabled` (fails closed) |
 | `retention` | `enabled` | `bool` | `false` | Periodically delete terminal rows (resolved approvals, fired alarms, delivered nudges, finished sessions/delegations) and deny dead agents' pending approvals |
 | `retention` | `days` | `int` | `30` | Only rows older than this are deleted |
 | `retention` | `interval_cycles` | `int` | `100` | Run the janitor every N heartbeats |
 | `retention` | `max_runs` | `int` | `50` | Keep at most this many run-log directories under `logs/`; oldest are deleted first (0 = unlimited) |
+| `retention` | `log_max_bytes` | `int` | `0` | Rotate a run-log JSONL stream once it reaches this size (0 = off; restart-required) |
+| `retention` | `log_max_files` | `int` | `3` | Rotated generations kept per log stream (`<name>.1`, `<name>.2`, ...) |
 | `server` | `api_key` | `str` | `""` | Require `X-Hive-Key` on REST data routes; empty = no auth (also `HIVE_API_KEY`) |
 | `server` | `cors_origins` | `list[str]` | `[]` | Allowed CORS origins; empty = no CORS middleware |
 | `server` | `session_ttl_hours` | `int` | `0` | Expire running sessions idle longer than this (via the janitor); 0 = never |
+| `observability` | `otel_enabled` | `bool` | `false` | Export daemon lifecycle spans/metrics to OTLP (requires the `[otel]` extra; also `HIVE_OTEL_ENABLED`) |
+| `observability` | `otel_endpoint` | `str` | `http://localhost:4317` | OTLP gRPC endpoint (also `HIVE_OTEL_ENDPOINT`) |
+| `observability` | `otel_service_name` | `str` | `hive-daemon` | `service.name` resource attribute (also `HIVE_OTEL_SERVICE_NAME`) |
+| `observability` | `otel_export_interval_s` | `float` | `30.0` | Span/metric buffer flush interval in seconds (also `HIVE_OTEL_EXPORT_INTERVAL_S`) |
 
-Env var overrides: `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`, `HIVE_STARTING_BALANCE`, etc.
+Env var overrides: `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`, `HIVE_STARTING_BALANCE`, `HIVE_OTEL_ENABLED`, `HIVE_OTEL_ENDPOINT`, etc.

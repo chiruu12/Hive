@@ -258,7 +258,8 @@ except HiveError as e:
 | Error | Raised when | Also subclasses |
 |-------|-------------|-----------------|
 | `HiveError` | base for all Hive errors | `Exception` |
-| `AgentNotFoundError` | an agent id/name/prefix can't be resolved | `ValueError` |
+| `AgentNotFoundError` | an agent exact id/name can't be resolved | `ValueError` |
+| `AmbiguousAgentError` | multiple agents share the exact name (or unique-prefix id lookup) | `ValueError` |
 | `ProfileNotFoundError` | a preset/profile file is missing | `FileNotFoundError` |
 
 Each subclasses the builtin it replaced, so existing `except ValueError` /

@@ -103,6 +103,32 @@ class TestWebhookTrigger:
         finally:
             await wh.stop()
 
+    @pytest.mark.asyncio
+    async def test_webhook_413_oversized_body_skips_callback(self) -> None:
+        """Oversized Content-Length must 413 and never invoke the route callback."""
+        received: list[str] = []
+
+        def handler(body: str) -> None:
+            received.append(body)
+
+        wh = WebhookTrigger(host="127.0.0.1", port=0, max_body_bytes=64)
+        wh.register("/big", handler, method="POST")
+        await wh.start()
+
+        port = wh._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.post(
+                    f"http://127.0.0.1:{port}/big",
+                    content=b"x" * 200,
+                )
+                assert resp.status_code == 413
+        finally:
+            await wh.stop()
+
+        assert received == []
+
 
 class TestHotkeyTrigger:
     def test_import_error_without_pynput(self) -> None:

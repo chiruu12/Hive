@@ -102,3 +102,31 @@ class TestHtmlExport:
         export_html_report(run_id, base / "logs", output)
         content = output.read_text()
         assert "--bg: #1a1b26" in content
+
+    def test_escapes_html_in_goals_and_notepad(self, run_dir: tuple[str, Path]):
+        """Exported HTML must escape agent-controlled text (XSS footgun)."""
+        run_id, base = run_dir
+        agent_dir = base / "logs" / "runs" / run_id / "agents" / "agent-a"
+        goal = {
+            "agent_id": "agent-a",
+            "goal_id": "g-xss",
+            "event": "generated",
+            "objective": '<script>alert("xss")</script>',
+        }
+        with (agent_dir / "goals.jsonl").open("a") as f:
+            f.write(json.dumps(goal) + "\n")
+
+        hive_dir = base / ".hive"
+        journals = hive_dir / "journals" / "agent-a"
+        journals.mkdir(parents=True)
+        (journals / "notepad.md").write_text("<img src=x onerror=alert(1)>note")
+
+        output = base / "report.html"
+        export_html_report(run_id, base / "logs", output, hive_dir=hive_dir)
+        content = output.read_text()
+
+        # Raw tags must not appear; escaped entities prove html.escape ran.
+        assert "<script>" not in content
+        assert "<img" not in content
+        assert "&lt;script&gt;" in content
+        assert "&lt;img src=x onerror=alert(1)&gt;" in content

@@ -44,15 +44,63 @@ class A2AToolkit(Toolkit):
         """Run INPUT guardrails on inter-agent message content."""
         return sanitize_inter_agent_content(content, self._guardrails, agent_id=self._agent_id)
 
+    @staticmethod
+    def _validate_target_id(target_agent: str) -> str | None:
+        """Reject empty or path-traversal agent IDs. Returns error string or None."""
+        if not target_agent or not target_agent.strip():
+            return "Invalid target agent: empty id"
+        if "/" in target_agent or "\\" in target_agent or ".." in target_agent:
+            return f"Invalid target agent: {target_agent!r}"
+        if "\x00" in target_agent:
+            return f"Invalid target agent: {target_agent!r}"
+        return None
+
+    async def _resolve_target(self, target_agent: str) -> tuple[str | None, str | None]:
+        """Return ``(agent_id, None)`` on success or ``(None, error)`` if denied.
+
+        When the underlying :class:`A2AStore` has no hive store (demos / unit
+        tests), ``target_agent`` is returned as-is after ID validation. With a
+        store (daemon ACL on), the target must match exactly one registered
+        agent by ``agent_id`` or ``name`` -- same contract as CommsToolkit.
+        """
+        if self._a2a._store is None:
+            return target_agent, None
+
+        agents = await self._store.list_agents()
+        for a in agents:
+            if a.agent_id == target_agent:
+                return a.agent_id, None
+        name_matches = [a for a in agents if a.name == target_agent]
+        if len(name_matches) == 1:
+            return name_matches[0].agent_id, None
+        if len(name_matches) > 1:
+            ids = ", ".join(a.agent_id for a in name_matches)
+            return None, (
+                f"Ambiguous target agent: {target_agent} "
+                f"(matches {len(name_matches)} agents; use full agent_id: {ids})"
+            )
+        return None, f"Agent not found: {target_agent}"
+
+    async def _resolve_send_target(self, to_agent: str) -> tuple[str | None, str | None]:
+        """Validate + resolve a send target; returns ``(id, None)`` or ``(None, err)``."""
+        id_error = self._validate_target_id(to_agent)
+        if id_error:
+            return None, id_error
+        return await self._resolve_target(to_agent)
+
     @tool()
     async def send_request(
         self, to_agent: str, subject: str, body: str, priority: str = "4"
     ) -> str:
         """Send a request to another agent expecting a response."""
+        resolved, resolve_error = await self._resolve_send_target(to_agent)
+        if resolve_error is not None or resolved is None:
+            return resolve_error or f"Agent not found: {to_agent}"
+
         msg = A2AMessage(
             type=A2AMessageType.REQUEST,
             from_agent=self._agent_id,
-            to_agent=to_agent,
+            to_agent=resolved,
             subject=subject,
             body=body,
             priority=int(float(priority)),
@@ -63,17 +111,21 @@ class A2AToolkit(Toolkit):
             {
                 "message_id": msg.message_id,
                 "status": "sent",
-                "to": to_agent,
+                "to": resolved,
             }
         )
 
     @tool()
     async def send_query(self, to_agent: str, question: str) -> str:
         """Ask another agent a question."""
+        resolved, resolve_error = await self._resolve_send_target(to_agent)
+        if resolve_error is not None or resolved is None:
+            return resolve_error or f"Agent not found: {to_agent}"
+
         msg = A2AMessage(
             type=A2AMessageType.QUERY,
             from_agent=self._agent_id,
-            to_agent=to_agent,
+            to_agent=resolved,
             subject=question[:80],
             body=question,
             expects_reply=True,
@@ -83,17 +135,21 @@ class A2AToolkit(Toolkit):
             {
                 "message_id": msg.message_id,
                 "status": "sent",
-                "to": to_agent,
+                "to": resolved,
             }
         )
 
     @tool()
     async def send_review_request(self, to_agent: str, subject: str, body: str) -> str:
         """Request a peer review from another agent."""
+        resolved, resolve_error = await self._resolve_send_target(to_agent)
+        if resolve_error is not None or resolved is None:
+            return resolve_error or f"Agent not found: {to_agent}"
+
         msg = A2AMessage(
             type=A2AMessageType.REVIEW,
             from_agent=self._agent_id,
-            to_agent=to_agent,
+            to_agent=resolved,
             subject=subject,
             body=body,
             expects_reply=True,
@@ -103,7 +159,7 @@ class A2AToolkit(Toolkit):
             {
                 "message_id": msg.message_id,
                 "status": "sent",
-                "to": to_agent,
+                "to": resolved,
             }
         )
 

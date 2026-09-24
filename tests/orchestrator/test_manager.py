@@ -122,3 +122,135 @@ class TestSessionManager:
         event.set()
         await asyncio.sleep(0.05)
         assert len(started) == 3
+
+    @pytest.mark.asyncio
+    @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
+    async def test_session_timeout_status_persists(self, mock_exec, manager):
+        """Timed-out sessions surface TIMEOUT status and persist the result."""
+        proc = AsyncMock()
+        proc.communicate = AsyncMock(side_effect=TimeoutError)
+        proc.returncode = None
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+        mock_exec.return_value = proc
+
+        sid = await manager.create("slow", "/w", timeout=1)
+        await manager.await_session(sid)
+
+        assert manager.get_status(sid) == "timeout"
+        result = manager.get_result(sid)
+        assert result is not None
+        assert result.exit_code == -1
+        assert "timed out" in result.output
+        assert (manager._sessions_dir / f"{sid}.json").exists()
+        proc.terminate.assert_called()
+
+    @pytest.mark.asyncio
+    @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
+    async def test_cancel_fail_closed_terminates_process(self, mock_exec, manager):
+        """Cancelling the runner stores a Cancelled result and kills the CLI."""
+        started = asyncio.Event()
+        proc = AsyncMock()
+        proc.returncode = None
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+
+        async def hang_communicate():
+            started.set()
+            await asyncio.sleep(3600)
+            return (b"", b"")
+
+        proc.communicate = hang_communicate
+        mock_exec.return_value = proc
+
+        sid = await manager.create("hang", "/w")
+        await started.wait()
+        task = manager._tasks[sid]
+        task.cancel()
+        await manager.await_session(sid)
+
+        result = manager.get_result(sid)
+        assert result is not None
+        assert result.output == "Cancelled"
+        assert result.exit_code == -1
+        # Cancelled path is fail-closed in memory but not written as success.
+        assert not (manager._sessions_dir / f"{sid}.json").exists()
+        proc.terminate.assert_called()
+
+    @pytest.mark.asyncio
+    @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
+    async def test_cancel_survives_terminate_raising(self, mock_exec, manager):
+        """Cleanup terminate() errors must not prevent storing Cancelled."""
+        started = asyncio.Event()
+        proc = AsyncMock()
+        proc.returncode = None
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+
+        async def hang_communicate():
+            started.set()
+            await asyncio.sleep(3600)
+            return (b"", b"")
+
+        proc.communicate = hang_communicate
+        mock_exec.return_value = proc
+
+        sid = await manager.create("hang", "/w")
+        await started.wait()
+        session = manager._sessions[sid]
+        session.terminate = AsyncMock(side_effect=RuntimeError("terminate boom"))
+
+        task = manager._tasks[sid]
+        task.cancel()
+        await manager.await_session(sid)
+
+        result = manager.get_result(sid)
+        assert result is not None
+        assert result.output == "Cancelled"
+        assert result.exit_code == -1
+        assert not (manager._sessions_dir / f"{sid}.json").exists()
+        session.terminate.assert_awaited()
+
+    @pytest.mark.asyncio
+    @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
+    async def test_terminate_api_cleans_up_process_and_task(self, mock_exec, manager):
+        """Public terminate() kills the CLI and cancels the runner (vs raw task.cancel)."""
+        started = asyncio.Event()
+        proc = AsyncMock()
+        proc.returncode = None
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+
+        async def hang_communicate():
+            started.set()
+            await asyncio.sleep(3600)
+            return (b"", b"")
+
+        proc.communicate = hang_communicate
+        mock_exec.return_value = proc
+
+        sid = await manager.create("hang", "/w")
+        await started.wait()
+        session = manager._sessions[sid]
+        task = manager._tasks[sid]
+
+        await manager.terminate(sid)
+        await manager.await_session(sid)
+
+        # API path tears down the subprocess before cancelling the runner task.
+        proc.terminate.assert_called()
+        assert task.done()
+        assert session.status.value == "failed"
+        result = manager.get_result(sid)
+        assert result is not None
+        assert result.output == "Cancelled"
+        assert result.exit_code == -1
+        assert not (manager._sessions_dir / f"{sid}.json").exists()
+
+    @pytest.mark.asyncio
+    async def test_terminate_unknown_session_is_noop(self, manager):
+        await manager.terminate("missing-session-id")

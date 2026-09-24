@@ -1,10 +1,27 @@
-# Secure deployment config template for `.hive/config.yaml`.
+# Secure production config template for `.hive/config.yaml`.
 #
-# Copy the sections you need into your hive config. Global defaults stay
-# permissive for local-first dev; this file opts into tighter collaboration
-# safety without changing out-of-the-box behavior.
+# Recommended when agents collaborate, shell tools are available, or the REST
+# server may be reachable beyond localhost.
 #
-# Validate: `python -c "from pathlib import Path; import yaml; from hive.config import HiveConfig; HiveConfig(**yaml.safe_load(Path('profiles/_secure.yaml.example').read_text()))"`
+# Global package defaults stay local-first (guardrails/approval OFF; shell dev
+# commands and plugins OFF). This template opts into tighter collaboration
+# safety without flipping those global defaults for every install.
+#
+# Usage:
+#   1. Merge safely: `hive config --apply-secure`
+#      Copyable package path: `hive config --secure-template`
+#   2. Adjust the sample spend limits for your deployment
+#   3. Set HIVE_API_KEY (or server.api_key) before exposing REST
+#   4. Validate: `hive config --validate`
+#   5. Confirm posture: `hive doctor`
+#
+# Full narrative: docs/hardening-guide.md (H4 + Migration Guide)
+
+daemon:
+  # Hard spend ceilings; tune both values for your workload.
+  budget_usd: 10.0
+  budget_tokens: 250000
+  budget_persist: true
 
 guardrails:
   enabled: true
@@ -15,6 +32,11 @@ guardrails:
 
 approval:
   enabled: true
+  # shell_exec is also @tool(requires_approval=True); listing it here makes the
+  # production policy explicit. Add more deployment-specific tool names.
+  require_for: ["shell_exec"]
+  auto_approve: []
+  timeout_cycles: 0
 
 tools:
   shell_allow_dev_commands: false
@@ -24,5 +46,8 @@ plugins:
   enabled: false
 
 server:
-  # Set via env or here before exposing REST beyond localhost.
-  api_key: "change-me-before-deploy"
+  # Empty keeps non-loopback binds fail-closed. Prefer HIVE_API_KEY at runtime.
+  api_key: ""
+
+# Crash-durable acknowledged event appends (slower than the local-first default).
+event_log_fsync: true

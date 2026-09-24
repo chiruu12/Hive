@@ -26,7 +26,11 @@ Each agent tracks a `SufferingState` with active stressors. Stressors escalate o
 | Dominant | 0.75 | Suffering demands immediate attention |
 | Crisis | 0.90 | Crisis mode -- extreme behavioral shift |
 
-In **crisis mode** (cumulative load > 0.9): `risk_tolerance` jumps to 0.9, `concentration` drops to 0.3. The agent may frantically spawn sub-agents or completely shut down.
+In **crisis mode** (cumulative load >= 0.90): `risk_tolerance` jumps to 0.9, `concentration` drops to 0.3. The agent may frantically spawn sub-agents or completely shut down.
+
+Crisis uses **simple hysteresis** (no cooldown): an agent enters crisis when load reaches `threshold_crisis` (default 0.90) and stays latched until load drops below `threshold_dominant` (default 0.75). That band prevents rapid oscillation around the crisis threshold from repeatedly force-resetting suffering.
+
+After `crisis_reset_after` consecutive latched crisis cycles (default 3), suffering force-resets to prevent permanent lockup. There is no post-reset cooldown -- reset counting resumes immediately if crisis re-enters.
 
 ## Escalation
 
@@ -38,8 +42,6 @@ Each stressor has an escalation rate (severity increase per cycle). Built-in rat
 - Purposelessness: 0.02/cycle
 - Identity Violation: 0.035/cycle
 - Existential Threat: 0.05/cycle
-
-After 3 cycles in crisis mode, suffering force-resets to prevent permanent lockup.
 
 ## Adding Custom Stressors
 

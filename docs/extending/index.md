@@ -120,6 +120,71 @@ async def test_my_provider():
     assert result.message.content == "Hello from MyProvider"
 ```
 
+## 2b. LiteLLM / OpenAI Tool Interop
+
+`hive.compat` converts Hive toolkits to the OpenAI function-calling wire format
+and executes the tool calls those APIs emit. Use it when an existing stack
+(LiteLLM, the OpenAI SDK, or any OpenAI-compatible client) should drive Hive
+tools without porting them.
+
+```python
+from hive.compat import HiveToolAdapter
+from hive.tools import Toolkit, tool
+
+class MathToolkit(Toolkit):
+    @tool()
+    def add(self, a: int, b: int) -> int:
+        """Add two numbers.
+
+        Args:
+            a: First addend.
+            b: Second addend.
+        """
+        return a + b
+
+adapter = HiveToolAdapter(MathToolkit())
+
+# 1. Hand the schemas to any OpenAI-compatible client (LiteLLM shown here).
+import litellm
+
+response = await litellm.acompletion(
+    model="claude-3-5-sonnet",
+    messages=[{"role": "user", "content": "What is 2 + 3?"}],
+    tools=adapter.to_openai_tools(),
+)
+
+# 2. Execute whatever tool calls come back against the Hive toolkit.
+for call in response.choices[0].message.tool_calls or []:
+    result = await adapter.from_openai_tool_call(call)  # "5"
+```
+
+Adapter API:
+
+- `to_openai_tools()` -- the `tools=` array (`type: "function"` entries).
+- `to_openai_functions()` -- the legacy `functions=` array (bare function objects).
+- `from_openai_tool_call(call)` -- runs one tool call (dict or SDK object) and
+  returns the tool's string result. Raises `KeyError` for unknown tools and
+  `ValueError` for malformed JSON arguments.
+
+`LiteLLMProvider` goes the other direction: it wraps `litellm.acompletion` as a
+Hive `BaseProvider`, so any LiteLLM model string works wherever Hive expects a
+provider (agents, routing, daemon). It needs the optional extra:
+
+```bash
+pip install 'hive-agent[compat]'
+```
+
+```python
+from hive.compat import LiteLLMProvider
+from hive.runtime.types import Message
+
+provider = LiteLLMProvider(model="gpt-4o", api_key="...", timeout=30)
+result = await provider.generate([Message.user("hi")])
+```
+
+Only schema conversion and call dispatch live here -- no agent-framework
+bridging, and `litellm` is never imported unless the provider is used.
+
 ## 3. Custom Stressor
 
 Register new stressor types via `StressorRegistry`. Agents can then experience stressors beyond the 6 built-in types.
@@ -516,6 +581,10 @@ def test_custom_stt():
 
 Built-in providers: `WhisperLocal` (mlx-whisper / faster-whisper), `GroqSTT`, `DeepgramSTT`. Use `create_stt_provider()` for auto-detection.
 
+`create_stt_provider` is fail-closed: an explicit name with a missing API key / backend raises `RuntimeError` with a clear message (e.g. set `GROQ_API_KEY` / `DEEPGRAM_API_KEY`, or install a local whisper backend). Auto-detect raises when nothing is available. Cloud providers treat permanent 4xx (including 401) as non-retryable and fail immediately.
+
+There is no dedicated `hive voice` CLI command yet. Future voice CLI entrypoints should use `_create_cli_stt_provider` in `hive.cli.main`, which prints the `RuntimeError` / `ValueError` message and exits 1 instead of dumping a traceback. Library callers catch `RuntimeError` themselves.
+
 ## 9. Custom Intent Router
 
 Use `IntentRouter` for LLM-based text classification with user-defined intents.
@@ -591,18 +660,34 @@ Implement the `Trigger` protocol for custom trigger types.
 
 ## 11. Plugin System
 
-Drop a Python file containing a `Toolkit` subclass in `.hive/plugins/`. Enable
-plugin loading in `.hive/config.yaml` first (disabled by default for security --
-plugins execute arbitrary Python with full process privileges, and agents can
-write new plugin files that hot-load every 10 daemon cycles):
+Drop a Python file containing a `Toolkit` subclass in `.hive/plugins/`, or
+scaffold one with the CLI:
+
+```bash
+hive plugins new calculator          # writes .hive/plugins/calculator.py
+hive plugins list                    # inventory (no import)
+hive plugins validate                # allowlist/hash/path checks (no import)
+```
+
+`hive plugins new` does **not** enable loading. Enable plugin loading in
+`.hive/config.yaml` explicitly (disabled by default for security -- plugins
+execute arbitrary Python with full process privileges, and agents can write
+new plugin files that hot-load every 10 daemon cycles):
 
 ```yaml
 plugins:
   enabled: true
-  allowlist: []   # optional: restrict to named files/stems
+  allowlist:
+    - "calculator.py"                    # approve this exact file by name
+    # - "calculator:sha256=<64 hex>"     # or pin its exact bytes
 ```
 
-Once enabled, plugins are auto-discovered and loaded every 10 daemon cycles.
+The allowlist is **required** when plugins are enabled -- an empty allowlist
+fails closed and nothing loads. Entries match by filename or stem; adding
+`:sha256=<hex>` (from `sha256sum .hive/plugins/*.py` or the pin printed by
+`hive plugins new`) rejects the file if its bytes change after you approved
+it. Once enabled, allowlisted plugins are auto-discovered and loaded every
+10 daemon cycles.
 
 ```python
 # .hive/plugins/calculator.py
@@ -628,11 +713,21 @@ No registration needed -- the plugin loader discovers `Toolkit` subclasses autom
 # Test
 def test_plugin_discovered():
     from hive.runtime.plugin_loader import PluginLoader
-    loader = PluginLoader([Path(".hive/plugins")])
-    toolkits = loader.load()
+    loader = PluginLoader([Path(".hive/plugins")], allowlist=["calculator"])
+    toolkits = loader.discover()
     names = [tk.__name__ for tk in toolkits]
     assert "CalculatorToolkit" in names
 ```
+
+!!! warning "Loader validation is not a sandbox"
+    An allowlisted plugin runs with the daemon's full privileges -- it can
+    read every secret the daemon can and crash the process. The allowlist and
+    hash pins prove *which* files load and that approved bytes haven't been
+    swapped; they do not constrain what approved code does. `hive plugins
+    validate` checks policy without importing plugins; it is not isolation.
+    Only enable plugins you trust as much as the daemon itself. See
+    [the plugin sandbox design](../plans/plugin-sandbox-design.md) for the
+    threat model and the planned subprocess-isolation phase (#42).
 
 ## 12. Custom World Content (Events & Jobs)
 

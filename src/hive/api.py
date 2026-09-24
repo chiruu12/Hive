@@ -11,7 +11,6 @@ from hive.agents.profile import AgentProfile, resolve_profiles_dir
 from hive.agents.state import AgentState, AgentStatus
 from hive.daemon.loop import HiveDaemon
 from hive.daemon.setup import ensure_hive_dirs, initialize_hive
-from hive.errors import AgentNotFoundError
 from hive.memory.store import HiveStore
 
 
@@ -177,16 +176,9 @@ class Hive:
         _run_sync(store.update_agent_status(agent_id, AgentStatus.DEAD))
 
     def _resolve_agent(self, name_or_id: str) -> str:
-        """Resolve an agent name, ID, or prefix to a full agent_id."""
+        """Resolve an agent by exact ``agent_id`` or exact unique ``name``."""
+        from hive.agents.resolve import resolve_agent_id
+
         store = self._get_store()
         agents: list[AgentState] = _run_sync(store.list_agents())
-        for a in agents:
-            if a.agent_id == name_or_id:
-                return a.agent_id
-        for a in agents:
-            if a.name == name_or_id:
-                return a.agent_id
-        for a in agents:
-            if a.agent_id.startswith(name_or_id):
-                return a.agent_id
-        raise AgentNotFoundError(f"Agent not found: {name_or_id}")
+        return resolve_agent_id(agents, name_or_id)

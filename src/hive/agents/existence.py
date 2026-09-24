@@ -19,9 +19,11 @@ from hive.logging.models import DecisionLog
 from hive.logging.writer import LogWriter
 from hive.memory.events import EventLog, EventType, HiveEvent
 from hive.memory.store import HiveStore
+from hive.runtime.guardrails import sanitize_generated_goal
 from hive.runtime.types import Message
 
 if TYPE_CHECKING:
+    from hive.runtime.guardrails import GuardrailPipeline
     from hive.runtime.persona import Persona
     from hive.world.stats import AgentStats
 
@@ -47,6 +49,7 @@ class ExistenceLoop:
         notepad_content: str = "",
         persona: Persona | None = None,
         stats: AgentStats | None = None,
+        guardrails: GuardrailPipeline | None = None,
     ):
         self._agent_id = agent_id
         self._profile = profile
@@ -62,6 +65,7 @@ class ExistenceLoop:
         self._notepad_content = notepad_content
         self._persona = persona
         self._stats = stats
+        self._guardrails = guardrails
 
     async def _emit(self, event_type: EventType, data: dict[str, Any]) -> None:
         event = HiveEvent(
@@ -165,12 +169,28 @@ class ExistenceLoop:
                 objective=goal_text,
             )
 
+        # Standalone / non-daemon path: thin OUTPUT sanitize before save
+        # (daemon path uses persist=False and sanitizes in phase_goal_generation).
+        # Re-validate after sanitize -- redaction/truncation can invalidate a
+        # previously acceptable objective (too short, duplicate, etc.).
+        goal_text = sanitize_generated_goal(
+            goal_text,
+            self._guardrails,
+            agent_id=self._agent_id,
+        )
+        if goal_text is None:
+            logger.info(
+                "Generated goal blocked by OUTPUT sanitize for %s; skipping persist",
+                self._agent_id,
+            )
+            return spend
+
         goal_id = await save_generated_goal(
             agent_id=self._agent_id,
             objective=goal_text,
             store=self._store,
             recent_goals=recent_goals,
-            validate=False,
+            validate=True,
             reasoning=str(reasoning) if reasoning is not None else None,
             log_writer=self._log,
             event_log=self._events,

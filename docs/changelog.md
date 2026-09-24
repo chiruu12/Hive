@@ -2,6 +2,74 @@
 
 ## [Unreleased]
 
+## [0.6.4] -- 2026-07-31
+
+Daemon robustness, operator CLI, and enhancement tracks after 0.6.3. Package
+version is **0.6.4** (0.6.3 was not published separately). Guardrails /
+approval defaults remain opt-in; plugin OS sandbox (#42) is still design-only.
+
+### Added
+- **Operator CLI batch**: interactive `hive init` wizard (`--yes` / `--secure`
+  / `--profiles`), `hive config --explain`, `hive plugins list|validate|new`,
+  `hive backup` / `restore` / `migrate`, and `hive clone` (plus REST clone).
+- **CLI `--json` + exit codes**: stable JSON on `status`, `doctor`, `budget`,
+  `config`, `runs`, and `approvals` with secret redaction; exit `0` / `1` /
+  `2` (success / error / action-needed).
+- **MCP SSE / Streamable HTTP client**: remote MCP via `from_sse`,
+  `from_streamable_http`, `from_url`, custom headers, and url-based config
+  entries alongside stdio.
+- **OpenTelemetry / OTLP export**: optional daemon lifecycle spans/metrics;
+  fire-and-forget; graceful without `opentelemetry-sdk`.
+- **Daemon event SSE stream**: `GET /events/stream` for cycle / goal /
+  suffering / agent lifecycle events with backpressure and API-key auth.
+- **LiteLLM / OpenAI-tools adapter**: `HiveToolAdapter` plus optional
+  `[compat]` LiteLLM wrapper.
+- **Product demos**: offline `coding-team`, `hitl`, and `mcp` demos on
+  `ScriptedProvider`.
+- **Property-based tests**: Hypothesis coverage for shell, URL/SSRF, config
+  merge, and agent resolve (`-m "not property"` to skip).
+- **Cycle phase / isolation harness**: phase enter/exit pairing, `run_guarded`
+  status matrix, and daemon architecture guards.
+
+### Fixed
+- **CLI status/watch N+1**: batch `get_active_goals_map()` (constant queries
+  per refresh; output unchanged).
+- **Heartbeat stop/wake**: sleep task always cancelled/reaped; wake reasons
+  logged; wake-source exceptions consumed.
+- **Paused daemon life-event spend**: pause skips LLM-spending life events;
+  payday world tick continues; mid-batch freeze stops further spend.
+- **Cycle ceremony integrity**: pursuit/generation always pair `phase_exit`
+  with `phase_enter` on early return / cancel.
+- **Partial clones**: a failed memory/goal/identity copy now rolls the whole
+  clone back (agent row, journals, memory dir, identity file) and raises
+  `CloneError`, instead of leaving a profile-only agent the daemon would run.
+
+## [0.6.3] -- 2026-07-31
+
+Hardening follow-on after 0.6.2 (docs, plugin C+, residuals). Ships in the
+0.6.4 package; no separate 0.6.3 PyPI tag.
+
+### Security
+- **Plugin loader C+**: fail-closed empty allowlist when enabled,
+  `name:sha256=` content pins, world-writable directory rejection, doctor
+  allowlist audit. True OS sandbox still deferred (#42); design in
+  `docs/plans/plugin-sandbox-design.md`.
+- **`read_clipboard` sensitive-pattern warning**: warn-only scan for
+  credential-looking patterns (keys/tokens/JWTs/`key=value`); logs pattern
+  names, never content; 10 KB truncation unchanged.
+- **Docs catch-up for M2/M3**: hardening audit table marks delegated /
+  scheduled goal INPUT guardrails as mitigated (shipped since 0.6.2).
+
+### Added
+- **Canonical hardening guide**: `docs/hardening-guide.md` is the security
+  entry point; `hardening-spec.md` removed; audit marked point-in-time.
+- **Size-based run-log rotation**: `retention.log_max_bytes` /
+  `retention.log_max_files` (default off; restart-required).
+- **`agent.py` extraction prep**: characterization tests + extraction map
+  (no runtime behavior change).
+
+## [0.6.2] -- 2026-07-30
+
 ### Fixed
 - **Streaming endpoint honored guardrails**: when guardrails are enabled, the SSE
   task stream no longer forwards raw token deltas (which bypassed OUTPUT-stage PII
@@ -20,6 +88,12 @@
   redaction marker isn't glued onto the next word).
 
 ### Added
+- **Crisis hysteresis (no cooldown)** — agents enter crisis when suffering load reaches
+  `threshold_crisis` and stay latched until load drops below `threshold_dominant`,
+  preventing rapid oscillation from repeatedly force-resetting stressor history.
+  After `crisis_reset_after` consecutive latched crisis cycles, suffering still
+  force-resets; there is no post-reset cooldown. Legacy `threshold_crisis_exit` and
+  `crisis_reset_cooldown` config keys are ignored for backward compatibility.
 - **REST API server (`hive serve`)**: a FastAPI control plane behind the optional
   `[api]` extra, exposing agents over HTTP -- spawn/list/get/kill, nudge, run-a-task,
   SSE token streaming, goals, status, health, run logs, sessions, and approvals.

@@ -96,11 +96,16 @@ class CheckpointManager:
         return Checkpoint.model_validate_json(path.read_text())
 
     def list_checkpoints(self, agent_id: str) -> list[Checkpoint]:
+        """List checkpoints newest-first.
+
+        IDs are ``cp-{uuid4.hex[:8]}`` (not time-ordered), so we sort by
+        ``created_at`` with file mtime as a tie-breaker -- never by filename.
+        """
         agent_dir = self._agent_dir(agent_id)
-        cps = []
-        for f in sorted(agent_dir.glob("cp-*.json"), reverse=True):
+        entries: list[tuple[float, float, Checkpoint]] = []
+        for f in agent_dir.glob("cp-*.json"):
             try:
-                cps.append(Checkpoint.model_validate_json(f.read_text()))
+                cp = Checkpoint.model_validate_json(f.read_text())
             except Exception:
                 # Quarantine instead of silently skipping: the file is preserved
                 # for diagnosis but stops being re-parsed on every listing.
@@ -115,7 +120,14 @@ class CheckpointManager:
                     quarantined.name,
                     exc_info=True,
                 )
-        return cps
+                continue
+            try:
+                created = cp.created_at.timestamp()
+            except (OSError, OverflowError, ValueError):
+                created = f.stat().st_mtime
+            entries.append((created, f.stat().st_mtime, cp))
+        entries.sort(key=lambda e: (e[0], e[1]), reverse=True)
+        return [cp for _, _, cp in entries]
 
     def diff(self, cp_a: Checkpoint, cp_b: Checkpoint) -> dict[str, Any]:
         """Compare two checkpoints. Returns dict of what changed."""

@@ -16,7 +16,8 @@ from hive.memory.store import HiveStore
 from hive.server import ui
 from hive.server.deps import ServerContext, SessionService, require_api_key
 from hive.server.errors import register_error_handlers
-from hive.server.routes import agents, approvals, sessions, system, tasks
+from hive.server.event_stream import attach_daemon_bridge
+from hive.server.routes import agents, approvals, events, sessions, system, tasks
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ def create_app(root: Path | None = None, with_daemon: bool = False) -> FastAPI:
                 hive_dir,
                 logs_dir=resolve_logs_dir(hive_dir),
             )
+            attach_daemon_bridge(ctx.daemon, ctx.event_bus)
             daemon_task = asyncio.create_task(ctx.daemon.start())
             logger.info("Started in-process daemon")
 
@@ -103,6 +105,6 @@ def create_app(root: Path | None = None, with_daemon: bool = False) -> FastAPI:
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    for module in (agents, tasks, approvals, sessions, system, ui):
+    for module in (agents, tasks, approvals, sessions, system, events, ui):
         app.include_router(module.router)
     return app

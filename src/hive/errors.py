@@ -16,7 +16,11 @@ class HiveError(Exception):
 
 
 class AgentNotFoundError(HiveError, ValueError):
-    """An agent could not be resolved by id, name, or id-prefix."""
+    """An agent could not be resolved by exact id or exact name."""
+
+
+class AmbiguousAgentError(HiveError, ValueError):
+    """Multiple agents matched a name (or unique-prefix) lookup."""
 
 
 class ProfileNotFoundError(HiveError, FileNotFoundError):
@@ -25,6 +29,10 @@ class ProfileNotFoundError(HiveError, FileNotFoundError):
 
 class MissingDependencyError(HiveError, ImportError):
     """An optional dependency for a feature/provider is not installed."""
+
+
+class MCPConnectionError(HiveError, ConnectionError):
+    """Connecting to an MCP server failed (transport handshake or initialize)."""
 
 
 def require_dependency(module: str, extra: str) -> Any:

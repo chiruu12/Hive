@@ -8,6 +8,7 @@ Demonstrates:
 5. Safe toolkit binding (bind vs rebind)
 6. Config validation (threshold ordering, heartbeat, balance)
 7. Per-agent timeout in daemon (cycle_timeout)
+8. Secure deployment config (_secure.yaml.example, `hive doctor`)
 
 Run: uv run python examples/21_production_hardening.py
 """
@@ -19,6 +20,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+import yaml
 from pydantic import ValidationError
 
 from hive import (
@@ -28,6 +30,7 @@ from hive import (
     ToolkitAlreadyBoundError,
     tool,
 )
+from hive.agents.profile import secure_config_template_path
 from hive.config import DaemonConfig, HiveConfig, SufferingConfig
 from hive.models.base import BaseProvider
 from hive.runtime.types import GenerateResult, Message, ToolCall
@@ -296,6 +299,46 @@ def demo_timeout_info() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 8. Secure deployment config (collaboration posture)
+# ---------------------------------------------------------------------------
+def demo_secure_config() -> None:
+    print("\n=== 8. Secure Deployment Config ===")
+
+    # Local-first defaults: guardrails/approval/plugins off, budget unlimited.
+    default_cfg = HiveConfig()
+    print("  Local-first defaults (single-user runs):")
+    print(f"    guardrails.enabled: {default_cfg.guardrails.enabled}")
+    print(f"    approval.enabled:   {default_cfg.approval.enabled}")
+    print(f"    plugins.enabled:    {default_cfg.plugins.enabled}")
+    print(f"    daemon budget:      ${default_cfg.daemon.budget_usd} (0 = unlimited)")
+
+    # Preview the shipped secure template without touching .hive/config.yaml.
+    template_path = secure_config_template_path()
+    template_data = yaml.safe_load(template_path.read_text()) or {}
+    secure_cfg = HiveConfig(**template_data)
+    print(f"\n  Secure template ({template_path.name}):")
+    print(
+        f"    guardrails.enabled: {secure_cfg.guardrails.enabled} "
+        f"(pii={secure_cfg.guardrails.pii_action}, "
+        f"injection={secure_cfg.guardrails.injection_action})"
+    )
+    print(f"    approval gating:    {secure_cfg.approval.require_for}")
+    print(
+        f"    budget ceilings:    ${secure_cfg.daemon.budget_usd} / "
+        f"{secure_cfg.daemon.budget_tokens} tokens"
+    )
+    print(f"    shell dev commands: {secure_cfg.tools.shell_allow_dev_commands}")
+    print(f"    event_log_fsync:    {secure_cfg.event_log_fsync}")
+
+    print("\n  Apply the same posture from the CLI:")
+    print("    hive init")
+    print("    hive config --apply-secure   # merge template into .hive/config.yaml")
+    print("    export HIVE_API_KEY=...      # before exposing the REST server")
+    print("    hive config --validate")
+    print("    hive doctor                  # confirm overall posture")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 async def main() -> None:
@@ -309,6 +352,7 @@ async def main() -> None:
     await demo_error_context()
     demo_retry_info()
     demo_timeout_info()
+    demo_secure_config()
 
     print("\n" + "=" * 50)
     print("All examples complete.")

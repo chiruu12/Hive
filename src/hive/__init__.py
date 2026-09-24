@@ -1,6 +1,6 @@
 """Hive - Autonomous agent OS."""
 
-__version__ = "0.6.1"
+__version__ = "0.6.4"
 
 from hive.agents.existence import ExistenceLoop
 from hive.agents.goal_strategy import GeneratedGoal, GoalContext, GoalStrategy
@@ -16,7 +16,9 @@ from hive.daemon.loop import HiveDaemon
 from hive.daemon.setup import ensure_hive_dirs, initialize_hive
 from hive.errors import (
     AgentNotFoundError,
+    AmbiguousAgentError,
     HiveError,
+    MCPConnectionError,
     MissingDependencyError,
     ProfileNotFoundError,
     StructuredParseError,
@@ -93,6 +95,7 @@ from hive.world.state import WorldState
 __all__ = [
     "Agent",
     "AgentNotFoundError",
+    "AmbiguousAgentError",
     "AgentProfile",
     "AlarmChecker",
     "AlarmToolkit",
@@ -126,6 +129,7 @@ __all__ = [
     "HookRegistry",
     "HiveEvent",
     "HiveStore",
+    "MCPConnectionError",
     "MissingDependencyError",
     "ProfileNotFoundError",
     "StructuredParseError",

@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
+from hive.agents.resolve import resolve_agent
+from hive.errors import AgentNotFoundError, AmbiguousAgentError
 from hive.runtime.guardrails import sanitize_inter_agent_content
 from hive.runtime.types import Task
 from hive.tools.base import Toolkit, tool
@@ -50,22 +52,13 @@ class DaemonDelegationToolkit(Toolkit):
             objective: What you want the agent to accomplish.
         """
         agents = await self._store.list_agents()
-        target = None
-        for a in agents:
-            if a.agent_id == self._agent_id:
-                continue
-            if not a.is_alive():
-                continue
-            if (
-                a.name == agent_name
-                or a.agent_id == agent_name
-                or a.agent_id.startswith(agent_name)
-            ):
-                target = a
-                break
-        if not target:
-            alive = [a for a in agents if a.is_alive() and a.agent_id != self._agent_id]
-            names = ", ".join(a.name for a in alive)
+        candidates = [a for a in agents if a.is_alive() and a.agent_id != self._agent_id]
+        try:
+            target = resolve_agent(candidates, agent_name)
+        except AmbiguousAgentError as e:
+            return str(e)
+        except AgentNotFoundError:
+            names = ", ".join(a.name for a in candidates)
             return f"Agent not found: {agent_name}. Available: {names}"
 
         objective = self._sanitize_objective(objective, target_agent_id=target.agent_id)
@@ -88,7 +81,7 @@ class DaemonDelegationToolkit(Toolkit):
             delegation_id: The ID returned from delegate_task.
         """
         record = await self._engine.check_completion(delegation_id)
-        if not record:
+        if not record or record.from_agent != self._agent_id:
             return f"Delegation not found: {delegation_id}"
         return f"Status: {record.status}. Result: {record.result or 'pending'}"
 

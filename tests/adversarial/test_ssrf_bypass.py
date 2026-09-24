@@ -5,6 +5,7 @@ These tests probe the WebToolkit and LinkToolkit SSRF guards.
 
 from __future__ import annotations
 
+import ipaddress
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,7 +14,12 @@ import pytest
 
 from hive.memory.semantic import SemanticMemory
 from hive.tools.links.toolkit import LinkToolkit
-from hive.tools.url_safety import MAX_REDIRECTS, MAX_RESPONSE_BYTES, validate_url
+from hive.tools.url_safety import (
+    MAX_REDIRECTS,
+    MAX_RESPONSE_BYTES,
+    is_blocked_ip,
+    validate_url,
+)
 from hive.tools.web.toolkit import WebToolkit
 
 # ── SSRF Guard Unit Tests ────────────────────────────────────────────────────
@@ -75,6 +81,23 @@ class TestSSRFGuardBypassAttempts:
         # This might fail if DNS is unavailable, but should not block public IPs
         if error is None:
             assert ip is not None
+
+    def test_blocks_cgnat_shared_address_space(self):
+        """CGNAT 100.64.0.0/10 must be blocked (not covered by is_private)."""
+        assert is_blocked_ip(ipaddress.ip_address("100.64.0.1"))
+        assert is_blocked_ip(ipaddress.ip_address("100.127.255.255"))
+        assert not is_blocked_ip(ipaddress.ip_address("100.63.255.255"))
+        assert not is_blocked_ip(ipaddress.ip_address("100.128.0.1"))
+
+        for url in (
+            "http://100.64.0.1/",
+            "http://100.64.0.0/",
+            "http://100.127.255.255/",
+            "http://[::ffff:100.64.0.1]/",
+        ):
+            error, _ip = validate_url(url)
+            assert error is not None, f"Should block CGNAT: {url}"
+            assert "non-public" in error
 
 
 class _FakeAsyncStreamResp:
@@ -163,6 +186,7 @@ class TestSSRFViaRedirects:
 
         assert "Blocked" in result
         assert "Saved link" not in result
+        assert memory.recent(10) == []
 
 
 class TestWebSearchRedirectSSRF:
@@ -238,6 +262,9 @@ class TestLinkToolkitSSRFProtection:
         "http://10.0.0.1/",
         "http://172.16.0.1/",
         "http://192.168.0.1/",
+        "http://100.64.0.1/",  # CGNAT / shared address space
+        "http://100.127.255.255/",
+        "http://[::ffff:100.64.0.1]/",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::1]/",
         "file:///etc/passwd",
@@ -257,7 +284,11 @@ class TestLinkToolkitSSRFProtection:
         with patch("hive.tools.url_safety.httpx.AsyncClient") as mock_client:
             result = await link_toolkit.save_link(url)
         assert "Blocked:" in result
+        assert "Saved link" not in result
         mock_client.assert_not_called()
+        # Fail closed: no semantic link metadata persisted.
+        assert link_toolkit._memory is not None
+        assert link_toolkit._memory.recent(10) == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("url", BLOCKED_URLS)
@@ -266,6 +297,61 @@ class TestLinkToolkitSSRFProtection:
             result = await link_toolkit.scrape_link(url)
         assert "Blocked:" in result
         mock_client.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_scrape_link_uses_pinned_ip_path(self, link_toolkit: LinkToolkit) -> None:
+        """LinkToolkit must hit the same pinned-IP + Host + SNI path as WebToolkit."""
+        stream_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        class _RecordingClient:
+            def stream(self, *args: object, **kwargs: object) -> _FakeAsyncStreamResp:
+                stream_calls.append((args, kwargs))
+                return _FakeAsyncStreamResp(body=b"<html><title>ok</title><p>hi</p></html>")
+
+            async def __aenter__(self) -> _RecordingClient:
+                return self
+
+            async def __aexit__(self, *args: object) -> bool:
+                return False
+
+        with (
+            patch(
+                "hive.tools.url_safety.validate_url",
+                return_value=(None, "93.184.216.34"),
+            ),
+            patch(
+                "hive.tools.url_safety.httpx.AsyncClient",
+                return_value=_RecordingClient(),
+            ),
+        ):
+            result = await link_toolkit.scrape_link("https://example.com:8443/page")
+
+        assert "hi" in result or "ok" in result
+        assert len(stream_calls) == 1
+        args, kwargs = stream_calls[0]
+        assert args[0] == "GET"
+        assert args[1].startswith("https://93.184.216.34:8443/")
+        assert kwargs["follow_redirects"] is False
+        assert kwargs["headers"]["Host"] == "example.com:8443"
+        assert kwargs["extensions"]["sni_hostname"] == b"example.com"
+
+    @pytest.mark.asyncio
+    async def test_save_link_blocks_cgnat_redirect(self, link_toolkit: LinkToolkit) -> None:
+        """Redirect hop into CGNAT must fail closed (same as private IPs)."""
+        redirect_resp = _FakeAsyncStreamResp(
+            is_redirect=True,
+            location="http://100.64.0.1/internal",
+        )
+        with patch(
+            "hive.tools.url_safety.httpx.AsyncClient",
+            return_value=_FakeAsyncClient(redirect_resp),
+        ):
+            result = await link_toolkit.save_link("https://8.8.8.8/redir")
+
+        assert "Blocked" in result
+        assert "Saved link" not in result
+        assert link_toolkit._memory is not None
+        assert link_toolkit._memory.recent(10) == []
 
 
 # ── Response Size Limits ─────────────────────────────────────────────────────

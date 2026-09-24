@@ -66,7 +66,7 @@ flowchart LR
 | Full regex guardrail rewrite | Phase F documents bypass limits; replacement engine is a separate track |
 | PostgreSQL / second store backend | YAGNI |
 | Full swarm routing product feature | Not framework correctness |
-| Consolidating `hardening-guide.md` / `hardening-spec.md` / audit doc | Docs hygiene |
+| ~~Consolidating `hardening-guide.md` / `hardening-spec.md` / audit doc~~ | Done (0.6.3-a): spec deleted, guide is canonical, audit marked point-in-time |
 | `run_once` vs daemon `run` API parity | Phase G notes gaps; unification is API product work |
 | Persona / life-event edge-case sweep | Phase B/G add telemetry hooks; deep persona audit deferred |
 | HTTPS IP pinning (optional in F) | Ship only if team accepts TLS/SNI tradeoffs; HTTP pinning already exists |

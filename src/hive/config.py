@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _dotenv_cache: dict[str, str | None] = {}
 
@@ -51,7 +51,7 @@ class SufferingConfig(BaseModel):
     threshold_crisis: float = 0.90
     max_stressors: int = 5
     initial_severity: float = 0.20
-    crisis_reset_after: int = 3
+    crisis_reset_after: int = Field(default=3, ge=1)
     escalation_rates: dict[str, float] = Field(
         default_factory=lambda: {
             "futility": 0.025,
@@ -62,6 +62,17 @@ class SufferingConfig(BaseModel):
             "existential_threat": 0.070,
         }
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _strip_legacy_crisis_fields(cls, data: Any) -> Any:
+        """Drop removed crisis-policy keys so older configs still load."""
+        if not isinstance(data, dict):
+            return data
+        values = dict(data)
+        values.pop("threshold_crisis_exit", None)
+        values.pop("crisis_reset_cooldown", None)
+        return values
 
     @field_validator("threshold_constrained")
     @classmethod
@@ -286,8 +297,10 @@ class PluginsConfig(BaseModel):
     sandbox. An agent can write ``.hive/plugins/*.py`` via the file toolkit and
     the daemon hot-loads new plugin files every 10 cycles.
 
-    ``allowlist`` (filenames or stems) restricts which files load; empty means
-    all, preserving the documented drop-in workflow when plugins are enabled.
+    ``allowlist`` names which files may load (filenames or stems, optionally
+    pinned as ``name:sha256=<64 hex>`` so a swapped file is rejected). The
+    loader fails closed: ``enabled: true`` with an empty or invalid allowlist
+    loads nothing. See ``docs/plans/plugin-sandbox-design.md``.
 
     Default is ``False`` for security. Set ``enabled: true`` explicitly when
     you trust the plugin directory contents.
@@ -332,18 +345,62 @@ class RetentionConfig(BaseModel):
 
     ``max_runs`` limits how many run directories are kept. Oldest runs are
     deleted first.  ``0`` means unlimited.
+
+    ``log_max_bytes`` caps each run-log JSONL stream: when a file reaches the
+    cap it rotates to ``<name>.1``, ``<name>.2``, ... keeping
+    ``log_max_files`` generations.  ``0`` (default) disables size-based
+    rotation.  Like ``max_runs`` it applies regardless of ``enabled`` and is
+    read when the daemon constructs its log writer (restart-required).
     """
 
     enabled: bool = False
     days: int = 30
     interval_cycles: int = 100
     max_runs: int = 50
+    log_max_bytes: int = 0
+    log_max_files: int = 3
 
     @field_validator("days", "interval_cycles")
     @classmethod
     def _positive(cls, v: int) -> int:
         if v < 1:
             raise ValueError(f"retention values must be >= 1, got {v}")
+        return v
+
+    @field_validator("log_max_bytes")
+    @classmethod
+    def _log_max_bytes_non_negative(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"log_max_bytes must be >= 0 (0 disables), got {v}")
+        return v
+
+    @field_validator("log_max_files")
+    @classmethod
+    def _log_max_files_positive(cls, v: int) -> int:
+        if v < 1:
+            raise ValueError(f"log_max_files must be >= 1, got {v}")
+        return v
+
+
+class ObservabilityConfig(BaseModel):
+    """OpenTelemetry/OTLP export of daemon lifecycle spans and metrics.
+
+    Disabled by default. Requires the ``otel`` extra
+    (``pip install 'hive-agent[otel]'``); when the SDK is missing the daemon
+    logs once and continues with export disabled. Export is fire-and-forget:
+    a failing backend never breaks a daemon cycle.
+    """
+
+    otel_enabled: bool = False
+    otel_endpoint: str = "http://localhost:4317"
+    otel_service_name: str = "hive-daemon"
+    otel_export_interval_s: float = 30.0
+
+    @field_validator("otel_export_interval_s")
+    @classmethod
+    def _interval_positive(cls, v: float) -> float:
+        if v <= 0:
+            raise ValueError(f"otel_export_interval_s must be > 0, got {v}")
         return v
 
 
@@ -363,6 +420,36 @@ class MemoryConfig(BaseModel):
     unified: bool = True
 
 
+# Env var → (section, field|None, cast). ``field`` is None for root-level keys.
+# Shared by ``HiveConfig.load`` and ``hive config --explain``.
+ENV_CONFIG_MAP: dict[str, tuple[str, str | None, Callable[[str], Any]]] = {
+    "HIVE_HEARTBEAT": ("daemon", "heartbeat", int),
+    "HIVE_MAX_RETRIES": ("daemon", "max_retries", int),
+    "HIVE_DEFAULT_MODEL": ("model", "default_model", str),
+    "HIVE_STARTING_BALANCE": ("economy", "starting_balance", float),
+    "HIVE_PROFILES_DIR": ("profiles_dir", None, str),
+    "HIVE_LOGS_DIR": ("logs_dir", None, str),
+    "HIVE_EVENT_LOG_FSYNC": ("event_log_fsync", None, _parse_bool),
+    "HIVE_SEED": ("seed", None, int),
+    "HIVE_API_KEY": ("server", "api_key", str),
+    "HIVE_BUDGET_USD": ("daemon", "budget_usd", float),
+    "HIVE_BUDGET_TOKENS": ("daemon", "budget_tokens", int),
+    "HIVE_OTEL_ENABLED": ("observability", "otel_enabled", _parse_bool),
+    "HIVE_OTEL_ENDPOINT": ("observability", "otel_endpoint", str),
+    "HIVE_OTEL_SERVICE_NAME": ("observability", "otel_service_name", str),
+    "HIVE_OTEL_EXPORT_INTERVAL_S": ("observability", "otel_export_interval_s", float),
+}
+
+
+def env_override_for_path(path: str) -> str | None:
+    """Return the env var that overrides ``path``, if any."""
+    for env_key, (section, field, _cast) in ENV_CONFIG_MAP.items():
+        mapped = f"{section}.{field}" if field else section
+        if mapped == path:
+            return env_key
+    return None
+
+
 class HiveConfig(BaseModel):
     """Root configuration for all of Hive."""
 
@@ -377,6 +464,7 @@ class HiveConfig(BaseModel):
     plugins: PluginsConfig = PluginsConfig()
     retention: RetentionConfig = RetentionConfig()
     server: ServerConfig = ServerConfig()
+    observability: ObservabilityConfig = ObservabilityConfig()
     profiles_dir: str = ""
     logs_dir: str = "logs"
     # fsync every event-log append for crash durability (one fsync per event).
@@ -399,21 +487,7 @@ class HiveConfig(BaseModel):
                     file_data = yaml.safe_load(f) or {}
                 data.update(file_data)
 
-        env_map: dict[str, tuple[str, str | None, Callable[[str], Any]]] = {
-            "HIVE_HEARTBEAT": ("daemon", "heartbeat", int),
-            "HIVE_MAX_RETRIES": ("daemon", "max_retries", int),
-            "HIVE_DEFAULT_MODEL": ("model", "default_model", str),
-            "HIVE_STARTING_BALANCE": ("economy", "starting_balance", float),
-            "HIVE_PROFILES_DIR": ("profiles_dir", None, str),
-            "HIVE_LOGS_DIR": ("logs_dir", None, str),
-            "HIVE_EVENT_LOG_FSYNC": ("event_log_fsync", None, _parse_bool),
-            "HIVE_SEED": ("seed", None, int),
-            "HIVE_API_KEY": ("server", "api_key", str),
-            "HIVE_BUDGET_USD": ("daemon", "budget_usd", float),
-            "HIVE_BUDGET_TOKENS": ("daemon", "budget_tokens", int),
-        }
-
-        for env_key, (section, field, cast) in env_map.items():
+        for env_key, (section, field, cast) in ENV_CONFIG_MAP.items():
             val = os.environ.get(env_key)
             if val is not None:
                 if field:
@@ -504,6 +578,7 @@ _RESTART_PREFIXES: tuple[str, ...] = (
     "model.",
     "memory.",
     "server.",
+    "observability.",
     "suffering.",
 )
 
@@ -536,6 +611,11 @@ def classify_config_reload(keys: set[str]) -> dict[str, ReloadStatus]:
         else:
             result[key] = "restart_required"
     return result
+
+
+def reload_class_for_path(path: str) -> ReloadStatus:
+    """Return the reload class for a single config path."""
+    return classify_config_reload({path})[path]
 
 
 def reload_config_from_disk(hive_dir: Path | None = None) -> HiveConfig:
@@ -585,18 +665,100 @@ def restart_required_field_paths() -> list[str]:
     return sorted(restart)
 
 
-def config_truth_views(hive_dir: Path) -> dict[str, Any]:
-    """Return persisted, effective, and live config snapshots for operators."""
+def _flatten_leaves(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
+    """Flatten nested config values to dot-path leaves for difference checks."""
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        path = f"{prefix}.{key}" if prefix else key
+        if isinstance(value, dict):
+            out.update(_flatten_leaves(value, path))
+        else:
+            out[path] = value
+    return out
+
+
+def config_reload_summary(
+    reload_status: dict[str, ReloadStatus],
+    *,
+    daemon_running: bool,
+    hot_applied: bool = False,
+) -> dict[str, Any]:
+    """Summarize reload status for CLI/API operators."""
+    restart = any(status == "restart_required" for status in reload_status.values())
+    applied = any(status == "applied" for status in reload_status.values())
+    restart_required = restart and daemon_running and not hot_applied
+    if restart_required:
+        message = "Restart required: restart the daemon for restart-only changes to take effect."
+    elif restart:
+        message = "Restart-only changes were written; they will apply on next start."
+    elif applied:
+        message = "Changes were hot-applied."
+    else:
+        message = "No daemon reload action required."
+    return {
+        "daemon_running": daemon_running,
+        "applied": applied,
+        "restart_required": restart_required,
+        "message": message,
+    }
+
+
+def is_daemon_running(hive_dir: Path) -> bool:
+    """Return True when the daemon PID lockfile identifies a live Hive daemon."""
+    from hive.daemon.pidfile import matches_daemon_pid, read_daemon_pid
+
+    record = read_daemon_pid(hive_dir / "daemon.pid")
+    return record is not None and matches_daemon_pid(record)
+
+
+def config_truth_views(
+    hive_dir: Path,
+    *,
+    live_config: Any | None = None,
+    live_source: str | None = None,
+) -> dict[str, Any]:
+    """Return persisted, effective, live, restart, and profile truth for operators."""
+    from hive.agents.profile import profile_directory_info
+
     persisted = load_persisted_config(hive_dir)
-    effective = HiveConfig.load(hive_dir).model_dump(mode="json")
-    live: dict[str, Any] | None = None
-    if _config is not None:
-        live = _config.model_dump(mode="json")
+    effective_cfg = HiveConfig.load(hive_dir)
+    effective = effective_cfg.model_dump(mode="json")
+
+    if live_config is None:
+        live_obj = _config
+        source = "process" if _config is not None else None
+    else:
+        live_obj = live_config
+        source = live_source
+    live = live_obj.model_dump(mode="json") if live_obj is not None else None
+
+    effective_flat = _flatten_leaves(effective)
+    live_flat = _flatten_leaves(live) if isinstance(live, dict) else {}
+    changed = {path for path, value in effective_flat.items() if live_flat.get(path) != value}
+    restart_paths = restart_required_field_paths()
+    pending = sorted(
+        path
+        for path in changed
+        if any(path == prefix or path.startswith(f"{prefix}.") for prefix in restart_paths)
+    )
+
+    live_info = None
+    if live_obj is not None:
+        info = profile_directory_info(hive_dir, config=live_obj)
+        live_info = {"path": str(info.path), "source": info.source}
+    effective_info = profile_directory_info(hive_dir, config=effective_cfg)
+
     return {
         "persisted": persisted,
         "effective": effective,
         "live": live,
-        "restart_required_fields": restart_required_field_paths(),
+        "live_source": source,
+        "restart_required_fields": restart_paths,
+        "pending_restart_fields": pending,
+        "profiles": {
+            "effective": {"path": str(effective_info.path), "source": effective_info.source},
+            "live": live_info,
+        },
     }
 
 
@@ -620,7 +782,18 @@ def apply_config_patch(
         return base
 
     _deep_merge(data, patch)
-    HiveConfig(**data)
+    validated = HiveConfig(**data)
+    if validated.model_dump(exclude_unset=True) != data:
+        unknown = sorted(
+            _flatten_leaves(data).keys()
+            - _flatten_leaves(validated.model_dump(exclude_unset=True)).keys()
+        )
+        detail = (
+            f"unknown config key(s): {', '.join(unknown)}"
+            if unknown
+            else "config data changed by coercion"
+        )
+        raise ValueError(detail)
     with open(config_path, "w") as f:
         yaml.dump(data, f, default_flow_style=False)
 

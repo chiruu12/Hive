@@ -131,6 +131,64 @@ class TestAgentCyclePhaseOrder:
             "enter:cleanup",
         ]
         assert "enter:goal_pursuit" not in enters
+        exits = [e for e in phase_log if e.startswith("exit:")]
+        assert exits == [
+            "exit:approval_gate",
+            "exit:suffering_escalation",
+            "exit:context_assembly",
+            "exit:goal_generation",
+            "exit:cleanup",
+        ]
+        for phase in CyclePhase:
+            assert phase_log.count(f"enter:{phase.value}") == phase_log.count(
+                f"exit:{phase.value}"
+            ), f"{phase.value}: enter/exit count mismatch in {phase_log}"
+
+    @pytest.mark.asyncio
+    async def test_exception_path_phase_enter_exit_counts_match(self, hive_dir: Path) -> None:
+        """Injected exception mid-pursuit: every phase_enter still gets a phase_exit."""
+        from hive.daemon.loop import HiveDaemon
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store)
+        await store.save_goal("goal-exc-count", agent.agent_id, "boom work")
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        counts: dict[str, dict[str, int]] = {}
+
+        async def on_phase_enter(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                counts.setdefault(phase.value, {"enter": 0, "exit": 0})["enter"] += 1
+
+        async def on_phase_exit(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                counts.setdefault(phase.value, {"enter": 0, "exit": 0})["exit"] += 1
+
+        daemon.hooks.on("phase_enter", on_phase_enter)
+        daemon.hooks.on("phase_exit", on_phase_exit)
+
+        async def _boom(self: Any, *a: Any, **k: Any) -> Any:
+            raise RuntimeError("injected pursuit failure")
+
+        with (
+            patch(
+                "hive.daemon.agent_cycle_phases.DaemonAgentAdapter.pursue_goal",
+                _boom,
+            ),
+            patch(
+                "hive.daemon.loop.create_runtime_provider",
+                side_effect=_mock_provider,
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="injected pursuit failure"):
+                await daemon._run_agent_cycle(agent)
+
+        assert counts.get("goal_pursuit") == {"enter": 1, "exit": 1}
+        for phase, c in counts.items():
+            assert c["enter"] == c["exit"], f"{phase}: enter={c['enter']} exit={c['exit']}"
 
     @pytest.mark.asyncio
     async def test_guard_block_emits_no_later_phases(self, hive_dir: Path) -> None:
@@ -258,3 +316,160 @@ class TestAgentCycleTimeoutBranch:
         active = await store.get_active_goal(agent.agent_id)
         assert active is not None
         assert active["goal_id"] == "goal-preserve"
+
+    @pytest.mark.asyncio
+    async def test_run_guarded_cancel_resets_working_status(self, hive_dir: Path) -> None:
+        """stop()/cancel must not leave the agent stuck in WORKING."""
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store)
+        await store.update_agent_status(agent.agent_id, AgentStatus.WORKING)
+
+        from hive.daemon.loop import HiveDaemon
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        entered = asyncio.Event()
+
+        async def _hanging_cycle(_agent: AgentState) -> str:
+            entered.set()
+            await asyncio.Event().wait()
+            return "completed"
+
+        daemon._run_agent_cycle = _hanging_cycle  # type: ignore[method-assign]
+
+        sem = asyncio.Semaphore(8)
+        task = asyncio.create_task(
+            AgentCycleRunner(daemon, daemon._agent_context).run_guarded(
+                agent, cycle_timeout=0, sem=sem
+            )
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        updated = await store.get_agent(agent.agent_id)
+        assert updated is not None
+        assert updated.status == AgentStatus.IDLE
+
+    @pytest.mark.asyncio
+    async def test_pursuit_cancel_after_hitl_preserves_waiting(self, hive_dir: Path) -> None:
+        """CancelledError during commit after HITL park must not force IDLE."""
+        from hive.daemon.loop import HiveDaemon
+        from hive.runtime.bridge import GoalOutcome
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store)
+        await store.save_goal("goal-hitl-cancel", agent.agent_id, "gated work")
+
+        cfg = HiveConfig.load(hive_dir)
+        cfg.approval.enabled = True
+        set_config(cfg)
+        cfg.save(hive_dir)
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs")
+        phase_counts: dict[str, dict[str, int]] = {}
+
+        async def on_phase_enter(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                phase_counts.setdefault(phase.value, {"enter": 0, "exit": 0})["enter"] += 1
+
+        async def on_phase_exit(**kwargs: object) -> None:
+            phase = kwargs.get("phase")
+            if isinstance(phase, CyclePhase):
+                phase_counts.setdefault(phase.value, {"enter": 0, "exit": 0})["exit"] += 1
+
+        daemon.hooks.on("phase_enter", on_phase_enter)
+        daemon.hooks.on("phase_exit", on_phase_exit)
+
+        async def _park_outcome(self: Any, *a: Any, **k: Any) -> GoalOutcome:
+            await store.create_approval(
+                "ap-hitl-cancel",
+                agent.agent_id,
+                "shell_exec",
+                "{}",
+                "h1",
+                goal_id="goal-hitl-cancel",
+            )
+            return GoalOutcome(
+                waiting_approval=True,
+                approval_ids=["ap-hitl-cancel"],
+                cost_usd=0.01,
+                tokens=5,
+            )
+
+        async def _cancel_on_commit(self: Any, *a: Any, **k: Any) -> None:
+            raise asyncio.CancelledError()
+
+        with (
+            patch(
+                "hive.daemon.agent_cycle_phases.DaemonAgentAdapter.pursue_goal",
+                _park_outcome,
+            ),
+            patch.object(AgentCycleRunner, "_commit_budget", _cancel_on_commit),
+            patch("hive.daemon.loop.create_runtime_provider", side_effect=_mock_provider),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await daemon._run_agent_cycle(agent)
+
+        updated = await store.get_agent(agent.agent_id)
+        assert updated is not None
+        assert updated.status == AgentStatus.WAITING
+        assert len(await store.get_pending_approvals(agent.agent_id)) == 1
+        assert await store.get_active_goal(agent.agent_id) is not None
+        # CancelledError mid-phase must still pair every phase_exit.
+        assert phase_counts.get("goal_pursuit") == {"enter": 1, "exit": 1}
+        for phase, c in phase_counts.items():
+            assert c["enter"] == c["exit"], f"{phase}: enter={c['enter']} exit={c['exit']}"
+
+
+class TestGoalGenerationOutputBlock:
+    @pytest.mark.asyncio
+    async def test_output_block_skips_persist_and_hook(self, hive_dir: Path) -> None:
+        """OUTPUT-stage BLOCK must fail closed: no goal row, no goal_generated hook."""
+        from hive.agents.goal_strategy import GeneratedGoal, GoalContext
+        from hive.daemon.loop import HiveDaemon
+        from hive.runtime.guardrails import (
+            GuardrailAction,
+            GuardrailPipeline,
+            GuardrailStage,
+            PIIGuardrail,
+        )
+
+        class _PiiGoalStrategy:
+            async def generate_goal(self, context: GoalContext) -> GeneratedGoal:
+                return GeneratedGoal(
+                    objective="Email alice@example.com about the refactor plan today",
+                    cost_usd=0.01,
+                    tokens=20,
+                )
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        agent = await _seed_agent(store)
+
+        daemon = HiveDaemon(
+            hive_dir,
+            heartbeat=0,
+            logs_dir=hive_dir.parent / "logs",
+            goal_strategy=_PiiGoalStrategy(),
+        )
+        daemon._guardrails = GuardrailPipeline(
+            [PIIGuardrail(action=GuardrailAction.BLOCK, stages=(GuardrailStage.OUTPUT,))]
+        )
+
+        hooks: list[str] = []
+
+        async def on_goal_generated(**kwargs: object) -> None:
+            hooks.append("goal_generated")
+
+        daemon.hooks.on("goal_generated", on_goal_generated)
+
+        result = await daemon._run_agent_cycle(agent)
+
+        assert result == "idle"
+        assert await store.get_active_goal(agent.agent_id) is None
+        assert await store.list_agent_goals(agent.agent_id, limit=5) == []
+        assert hooks == []

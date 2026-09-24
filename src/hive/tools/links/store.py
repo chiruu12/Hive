@@ -17,6 +17,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from hive.tools.url_safety import validate_url
+
 logger = logging.getLogger(__name__)
 
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -51,6 +53,11 @@ class NamedLinkStore:
     preserving the original display name. Writes are atomic (temp file + rename)
     and a corrupt file is backed up and reset rather than wedging the store.
 
+    On load, entries that are malformed (wrong type, missing/empty URL) or that
+    fail SSRF / scheme validation are skipped and the JSON file is rewritten
+    atomically to contain only the safe remainder -- so host apps reading the
+    file raw never see private/CGNAT/metadata URLs or junk entries.
+
     Args:
         path: JSON file location. A host can point this at its own path so the
             store is shared with the host's UI.
@@ -69,12 +76,68 @@ class NamedLinkStore:
             try:
                 raw = json.loads(self._path.read_text())
                 if isinstance(raw, dict):
+                    skipped = False
                     for key, entry in raw.items():
-                        if isinstance(entry, dict) and isinstance(entry.get("url"), str):
-                            self._links[key] = {
-                                "name": str(entry.get("name", key)),
-                                "url": entry["url"],
-                            }
+                        # Re-validate on load so pre-existing private/CGNAT/metadata
+                        # targets, hand-edited junk, or wrong-typed entries are not
+                        # served. Skip + warn -- never crash the store -- then
+                        # rewrite the file so raw readers only see safe entries.
+                        if not isinstance(entry, dict):
+                            logger.warning(
+                                "named-link store at %s: skipping %r — "
+                                "entry must be an object with name/url fields "
+                                "(got %s)",
+                                self._path,
+                                key,
+                                type(entry).__name__,
+                            )
+                            skipped = True
+                            continue
+                        raw_url = entry.get("url")
+                        if not isinstance(raw_url, str):
+                            logger.warning(
+                                "named-link store at %s: skipping %r — "
+                                "url must be a string (got %s)",
+                                self._path,
+                                key,
+                                type(raw_url).__name__,
+                            )
+                            skipped = True
+                            continue
+                        url = raw_url.strip()
+                        if not url:
+                            logger.warning(
+                                "named-link store at %s: skipping %r — url is empty",
+                                self._path,
+                                key,
+                            )
+                            skipped = True
+                            continue
+                        if not _SCHEME_RE.match(url):
+                            logger.warning(
+                                "named-link store at %s: skipping %r — "
+                                "URL must start with http:// or https://",
+                                self._path,
+                                key,
+                            )
+                            skipped = True
+                            continue
+                        blocked, _validated_ip = validate_url(url)
+                        if blocked:
+                            logger.warning(
+                                "named-link store at %s: skipping %r — %s",
+                                self._path,
+                                key,
+                                blocked,
+                            )
+                            skipped = True
+                            continue
+                        self._links[key] = {
+                            "name": str(entry.get("name", key)),
+                            "url": url,
+                        }
+                    if skipped:
+                        self._save()
             except (json.JSONDecodeError, OSError, ValueError) as e:
                 # A corrupt file shouldn't wedge the store: back it up and reset.
                 logger.warning(
@@ -96,14 +159,18 @@ class NamedLinkStore:
         tmp.replace(self._path)
 
     def save(self, name: str, url: str) -> NamedLink:
-        """Upsert a named link. Raises ``ValueError`` on an empty name or a
-        non-http(s) URL."""
+        """Upsert a named link. Raises ``ValueError`` on an empty name, a
+        non-http(s) URL, or a host that fails SSRF validation (private,
+        loopback, CGNAT, metadata, etc.)."""
         key = normalize_name(name)
         if not key:
             raise ValueError("name must not be empty")
         url = url.strip()
         if not _SCHEME_RE.match(url):
             raise ValueError(f"url must start with http:// or https:// (got {url!r})")
+        blocked, _validated_ip = validate_url(url)
+        if blocked:
+            raise ValueError(blocked)
         self._load()
         entry = {"name": name.strip(), "url": url}
         self._links[key] = entry

@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 from hive.memory.semantic import SemanticMemory
+from hive.memory.tfidf_backend import validate_agent_id
 
 logger = logging.getLogger(__name__)
 
@@ -14,11 +15,13 @@ MIGRATION_MARKER = ".legacy_json_migrated"
 
 
 def legacy_json_path(hive_dir: Path, agent_id: str, legacy_dir: Path | None = None) -> Path:
+    validate_agent_id(agent_id)
     base = legacy_dir if legacy_dir is not None else hive_dir / "agent_memory"
     return base / f"{agent_id}.json"
 
 
 def migration_marker_path(hive_dir: Path, agent_id: str) -> Path:
+    validate_agent_id(agent_id)
     return hive_dir / "memory" / agent_id / MIGRATION_MARKER
 
 
@@ -33,6 +36,7 @@ async def migrate_legacy_json(
     Idempotent: writes a marker file so subsequent starts skip import.
     Returns the number of keys imported (0 when already migrated or no file).
     """
+    validate_agent_id(agent_id)
     marker = migration_marker_path(hive_dir, agent_id)
     if marker.exists():
         return 0

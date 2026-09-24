@@ -322,6 +322,140 @@ class TestBudgetWarning:
         assert "budget" in result.lower() or "cost" in result.lower()
 
     @pytest.mark.asyncio
+    async def test_budget_exceed_sanitizes_output(self) -> None:
+        """Budget-fail TaskResult.output must run through OUTPUT guardrails."""
+        from hive.config import GuardrailConfig
+        from hive.runtime.guardrails import build_guardrail_pipeline
+
+        provider = MockProvider(
+            [Message.assistant("contact me at leak@corp.com")],
+            cost_per_call=1.0,
+        )
+        agent = Agent(
+            name="test",
+            model=provider,
+            max_cost_usd=0.01,
+            guardrails=build_guardrail_pipeline(GuardrailConfig(enabled=True)),
+        )
+        result = await agent.run(Task(instruction="hi"))
+        assert result.status == TaskStatus.FAILED
+        assert "leak@corp.com" not in result.output
+        assert "REDACTED" in result.output
+
+    @pytest.mark.asyncio
+    async def test_run_once_wrap_up_checks_budget_after_final(self) -> None:
+        """Wrap-up generation spend must be checked after the final call."""
+
+        class CostlyWrapProvider(MockProvider):
+            async def generate_with_metadata(  # type: ignore[override]
+                self,
+                messages: list[Message],
+                tools: list[dict[str, Any]] | None = None,
+                temperature: float = 0.0,
+                max_tokens: int = 4096,
+                **kwargs: Any,
+            ) -> GenerateResult:
+                # First call: tool request (cheap). Second: wrap-up (expensive).
+                cost = 0.001 if self._call_count == 0 else 1.0
+                if self._call_count < len(self._responses):
+                    response = self._responses[self._call_count]
+                else:
+                    response = Message.assistant("wrap up with leak@corp.com")
+                self._call_count += 1
+                return GenerateResult(
+                    message=response,
+                    model="mock",
+                    input_tokens=10,
+                    output_tokens=5,
+                    cost_usd=cost,
+                )
+
+        class NoopToolkit(Toolkit):
+            @tool()
+            def noop(self) -> str:
+                """Do nothing."""
+                return "ok"
+
+        provider = CostlyWrapProvider(
+            [
+                Message.assistant("t", [ToolCall(id="t1", name="noop", arguments={})]),
+                Message.assistant("final text should not matter"),
+            ]
+        )
+        agent = Agent(
+            name="test",
+            model=provider,
+            toolkits=[NoopToolkit()],
+            max_cost_usd=0.5,
+        )
+        result = await agent.run_once("do", max_tool_rounds=1)
+        assert "budget" in result.lower() or "cost" in result.lower()
+
+    @pytest.mark.asyncio
+    async def test_run_once_wrap_up_budget_fail_sanitizes_log(self, tmp_path: Any) -> None:
+        """Post-final budget fail + OUTPUT sanitize: return budget msg, redact log."""
+        import json
+
+        from hive.config import GuardrailConfig
+        from hive.runtime.guardrails import build_guardrail_pipeline
+
+        class CostlyWrapProvider(MockProvider):
+            async def generate_with_metadata(  # type: ignore[override]
+                self,
+                messages: list[Message],
+                tools: list[dict[str, Any]] | None = None,
+                temperature: float = 0.0,
+                max_tokens: int = 4096,
+                **kwargs: Any,
+            ) -> GenerateResult:
+                # First call: tool request (cheap). Second: wrap-up (expensive + PII).
+                cost = 0.001 if self._call_count == 0 else 1.0
+                if self._call_count < len(self._responses):
+                    response = self._responses[self._call_count]
+                else:
+                    response = Message.assistant("done")
+                self._call_count += 1
+                return GenerateResult(
+                    message=response,
+                    model="mock",
+                    input_tokens=10,
+                    output_tokens=5,
+                    cost_usd=cost,
+                )
+
+        class NoopToolkit(Toolkit):
+            @tool()
+            def noop(self) -> str:
+                """Do nothing."""
+                return "ok"
+
+        provider = CostlyWrapProvider(
+            [
+                Message.assistant("t", [ToolCall(id="t1", name="noop", arguments={})]),
+                Message.assistant("wrap up with leak@corp.com"),
+            ]
+        )
+        agent = Agent(
+            name="wrap-budget",
+            model=provider,
+            toolkits=[NoopToolkit()],
+            max_cost_usd=0.5,
+            guardrails=build_guardrail_pipeline(GuardrailConfig(enabled=True)),
+            conversation_log_dir=tmp_path,
+        )
+        result = await agent.run_once("do", max_tool_rounds=1)
+        assert "budget" in result.lower() or "cost" in result.lower()
+        assert "leak@corp.com" not in result
+
+        files = list((tmp_path / "wrap-budget").glob("*.json"))
+        assert len(files) == 1
+        data = json.loads(files[0].read_text())
+        assert data["status"] == "budget_exceeded"
+        logged = files[0].read_text()
+        assert "leak@corp.com" not in logged
+        assert "REDACTED" in logged
+
+    @pytest.mark.asyncio
     async def test_no_warning_when_budget_disabled(self, caplog: pytest.LogCaptureFixture) -> None:
         provider = MockProvider([Message.assistant("done")], cost_per_call=0.5)
         agent = Agent(name="test", model=provider, max_cost_usd=0.0)

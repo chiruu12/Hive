@@ -51,6 +51,7 @@ class BudgetReservation:
     usd: float
     tokens: int
     noop: bool = field(default=False, repr=False)
+    settled: bool = field(default=False, repr=False)
 
     @classmethod
     def noop_reservation(cls) -> BudgetReservation:
@@ -151,31 +152,65 @@ class BudgetTracker:
         reservation: BudgetReservation | None,
         actual_usd: float = 0.0,
         actual_tokens: int = 0,
+        *,
+        persist_to: Path | None = None,
     ) -> None:
-        """Release a reservation and record actual spend."""
+        """Release a reservation and record actual spend.
+
+        When USD/token limits are configured, spend is soft-capped so totals
+        cannot exceed the budget (hard ceiling).  Oversized actuals are clamped
+        to remaining room after the reservation is released; the kill-switch
+        still fires when the cap is reached.
+
+        Commit is idempotent per reservation: a second ``commit``/``release`` on
+        the same reservation is a no-op.  The exceeded callback runs *after* the
+        lock is released so a ``CancelledError`` during the await cannot leave
+        the lock held or double-charge via a CancelledError handler re-commit.
+
+        Pass ``persist_to`` to write the ledger under the same lock so concurrent
+        commit+persist cannot drop spend via a stale snapshot.
+        """
         if actual_usd < 0:
             actual_usd = 0.0
         if actual_tokens < 0:
             actual_tokens = 0
+        on_exceeded: Callable[..., Any] | None = None
+        summary: BudgetSummary | None = None
         async with self._lock:
             if reservation is not None and not reservation.noop:
+                if reservation.settled:
+                    return
+                reservation.settled = True
                 self._reserved_usd = max(0.0, self._reserved_usd - reservation.usd)
                 self._reserved_tokens = max(0, self._reserved_tokens - reservation.tokens)
+            actual_usd, actual_tokens = self._soft_cap_actual(actual_usd, actual_tokens)
             self._spent_usd += actual_usd
             self._spent_tokens += actual_tokens
-            await self._maybe_fire_exceeded()
+            if persist_to is not None:
+                self._write_ledger(persist_to)
+            on_exceeded, summary = self._prepare_exceeded_callback()
+        await self._invoke_exceeded(on_exceeded, summary)
 
     async def release(self, reservation: BudgetReservation | None) -> None:
         """Return held capacity without recording spend."""
         if reservation is None or reservation.noop:
             return
         async with self._lock:
+            if reservation.settled:
+                return
+            reservation.settled = True
             self._reserved_usd = max(0.0, self._reserved_usd - reservation.usd)
             self._reserved_tokens = max(0, self._reserved_tokens - reservation.tokens)
 
-    async def record(self, cost_usd: float = 0.0, tokens: int = 0) -> None:
+    async def record(
+        self,
+        cost_usd: float = 0.0,
+        tokens: int = 0,
+        *,
+        persist_to: Path | None = None,
+    ) -> None:
         """Record a spend increment (no prior reservation)."""
-        await self.commit(None, cost_usd, tokens)
+        await self.commit(None, cost_usd, tokens, persist_to=persist_to)
 
     def is_exceeded(self) -> bool:
         """Return ``True`` if either budget limit has been exceeded."""
@@ -239,7 +274,10 @@ class BudgetTracker:
             self._exceeded_fired = False
 
     def load_from(self, path: Path) -> None:
-        """Load persisted spend totals (best-effort)."""
+        """Load persisted spend totals (best-effort).
+
+        Intended for daemon startup before concurrent commits begin.
+        """
         if not path.exists():
             return
         try:
@@ -251,7 +289,20 @@ class BudgetTracker:
             logger.warning("Could not load budget ledger from %s", path, exc_info=True)
 
     def save_to(self, path: Path) -> None:
-        """Persist spent totals atomically."""
+        """Persist spent totals atomically (no lock).
+
+        Prefer :meth:`save_to_locked` or ``persist_to=`` on :meth:`commit` when
+        the daemon may be committing concurrently.
+        """
+        self._write_ledger(path)
+
+    async def save_to_locked(self, path: Path) -> None:
+        """Persist spent totals under the budget lock (concurrent-safe)."""
+        async with self._lock:
+            self._write_ledger(path)
+
+    def _write_ledger(self, path: Path) -> None:
+        """Atomic ledger write; caller must hold ``_lock`` when racing commits."""
         payload = {
             "spent_usd": self._spent_usd,
             "spent_tokens": self._spent_tokens,
@@ -270,6 +321,30 @@ class BudgetTracker:
             except OSError:
                 pass
 
+    def _soft_cap_actual(self, actual_usd: float, actual_tokens: int) -> tuple[float, int]:
+        """Clamp actual spend to remaining budget room (caller holds ``_lock``)."""
+        if self._budget_usd > 0:
+            room_usd = max(0.0, self._budget_usd - self._spent_usd)
+            if actual_usd > room_usd:
+                logger.warning(
+                    "Budget commit soft-capped USD: actual=%.6f room=%.6f (budget=%.4f)",
+                    actual_usd,
+                    room_usd,
+                    self._budget_usd,
+                )
+                actual_usd = room_usd
+        if self._budget_tokens > 0:
+            room_tokens = max(0, self._budget_tokens - self._spent_tokens)
+            if actual_tokens > room_tokens:
+                logger.warning(
+                    "Budget commit soft-capped tokens: actual=%d room=%d (budget=%d)",
+                    actual_tokens,
+                    room_tokens,
+                    self._budget_tokens,
+                )
+                actual_tokens = room_tokens
+        return actual_usd, actual_tokens
+
     def _fits(self, estimate_usd: float, estimate_tokens: int) -> bool:
         if self.is_exceeded():
             return False
@@ -280,23 +355,38 @@ class BudgetTracker:
             return False
         return True
 
-    async def _maybe_fire_exceeded(self) -> None:
-        if not self._exceeded_fired and self.is_exceeded():
-            self._exceeded_fired = True
-            logger.warning(
-                "Budget exceeded: spent $%.4f / $%.4f, %d / %d tokens",
-                self._spent_usd,
-                self._budget_usd,
-                self._spent_tokens,
-                self._budget_tokens,
-            )
-            if self._on_exceeded is not None:
-                try:
-                    result = self._on_exceeded(self.summary())
-                    if asyncio.iscoroutine(result) or asyncio.isfuture(result):
-                        await result
-                except Exception:
-                    logger.exception("Budget exceeded callback failed")
+    def _prepare_exceeded_callback(
+        self,
+    ) -> tuple[Callable[..., Any] | None, BudgetSummary | None]:
+        """Mark exceeded under lock; return callback+summary to run unlocked."""
+        if self._exceeded_fired or not self.is_exceeded():
+            return None, None
+        self._exceeded_fired = True
+        logger.warning(
+            "Budget exceeded: spent $%.4f / $%.4f, %d / %d tokens",
+            self._spent_usd,
+            self._budget_usd,
+            self._spent_tokens,
+            self._budget_tokens,
+        )
+        if self._on_exceeded is None:
+            return None, None
+        return self._on_exceeded, self.summary()
+
+    async def _invoke_exceeded(
+        self,
+        on_exceeded: Callable[..., Any] | None,
+        summary: BudgetSummary | None,
+    ) -> None:
+        """Fire the kill-switch callback outside the budget lock."""
+        if on_exceeded is None or summary is None:
+            return
+        try:
+            result = on_exceeded(summary)
+            if asyncio.iscoroutine(result) or asyncio.isfuture(result):
+                await result
+        except Exception:
+            logger.exception("Budget exceeded callback failed")
 
 
 def budget_ledger_path(hive_dir: Path) -> Path:

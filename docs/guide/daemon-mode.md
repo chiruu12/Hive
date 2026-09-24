@@ -42,7 +42,8 @@ hive.start(heartbeat=10, cycles=50)
 
 ## Operating a Running Daemon
 
-The daemon writes its PID to `.hive/daemon.pid`, so it can be controlled
+The daemon writes its PID and a process start fingerprint to `.hive/daemon.pid`,
+so it can be controlled
 from any other terminal in the same project directory:
 
 ```bash
@@ -66,6 +67,12 @@ remain paused across daemon restarts until explicitly resumed.
 you can freeze the daemon while individual agents remain `idle`, or pause agents
 while the daemon heartbeat continues for others.
 
+Economy hooks honor the freeze selectively: a paused daemon skips life-event
+LLM calls (re-checked per event, so a mid-batch freeze stops further spend),
+while the payday world tick keeps running — it is deterministic and makes no
+provider calls, so freezing it would stall the economy simulation without
+saving budget. The budget kill-switch still applies on top of pause.
+
 The same operations are available over REST: per-agent
 (`POST /agents/{id}/pause`, `/resume`), daemon freeze (`POST /daemon/pause`,
 `/resume` when `hive serve --with-daemon`), and budget (`GET /budget`,
@@ -73,9 +80,10 @@ The same operations are available over REST: per-agent
 
 ## Config hot-reload vs restart
 
-`PATCH /config` (and manual edits to `.hive/config.yaml`) validate and write
-immediately. The running daemon **does not** reload every field on each change —
-only a documented hot subset is applied on the next heartbeat via
+`hive config <key> <value>` and `PATCH /config` validate before writing.
+Manual YAML edits are validated only when you run `hive config --validate` or
+start/reload a process. The running daemon **does not** reload every field on
+each change -- only a documented hot subset is applied on the next heartbeat via
 `HiveDaemon.reload_config()`. Everything else requires `hive restart`.
 
 | Key / prefix | Live reload? | Notes |
@@ -86,7 +94,8 @@ only a documented hot subset is applied on the next heartbeat via
 | `daemon.wake_poll_interval` | Yes | A2A / nudge / watch-file poll rate |
 | `daemon.tool_timeout` | Yes | Per-tool wall clock |
 | `daemon.max_steps_policy`, `pursuit_resume`, `pursuit_transcript_max_messages` | Yes | Pursuit behavior |
-| `retention.*` | Yes | Janitor schedule (when enabled) |
+| `retention.enabled`, `retention.days`, `retention.interval_cycles`, `retention.max_runs` | Yes | Janitor schedule (when enabled) |
+| `retention.log_max_bytes`, `retention.log_max_files` | **Restart** | `LogWriter` rotation caps fixed at daemon init |
 | `event_log_fsync` | Yes | Event log durability (`EventLog._fsync`) |
 | `daemon.preserve_active_goals_on_restart`, `daemon.preserve_active_goals_on_timeout` | **Restart** | Goal/transcript continuity on stop/start and timeout |
 | `daemon.max_retries` | **Restart** | Read at cycle init, not refreshed in `reload_config()` |
@@ -96,8 +105,11 @@ only a documented hot subset is applied on the next heartbeat via
 | `economy.*`, `model.*`, `memory.*`, `server.*`, `suffering.*` | **Restart** | World layer, providers, API auth |
 | `seed`, `profiles_dir` | **Restart** | RNG / profile discovery |
 
-`PATCH /config` returns a `reload` map per changed key (`applied` or
-`restart_required`). Disable per-agent toolkit reuse with
+CLI writes and `PATCH /config` return/report a reload classification per changed
+key (`applied` or `restart_required`). If no daemon is running, persisted values
+apply on the next start and no immediate restart is needed. `GET /config`
+separates persisted, effective, and API-process live values and reports pending
+restart-only differences. Disable per-agent toolkit reuse with
 `daemon.toolkit_cache: false` if you need to force fresh toolkit instances each
 cycle without restarting.
 
@@ -126,8 +138,10 @@ daemon:
 ```
 
 Set `budget_reserve_*` to at least your typical per-phase LLM cost so the
-reservation model can enforce a hard ceiling under concurrency. Undersized
-estimates re-open a small overshoot window of `N × (actual − estimate)`.
+reservation model can enforce a hard ceiling under concurrency. When actual
+spend exceeds the remaining room (for example undersized estimates), `commit`
+soft-caps the recorded amount to the configured limit and fires the kill-switch
+rather than allowing silent unlimited overshoot.
 
 ## Profile limits and step policy
 
@@ -205,19 +219,21 @@ limits remain enforced (`MAX_DEPTH=2`, `MAX_CHILDREN=5`).
 
 Sub-agents receive a **restricted toolkit allowlist** by default -- not the full parent
 set. Built-in defaults include file, memory, notepad, web, knowledge, links, clipboard,
-comms, a2a, task, alarm, and sub_agents. Shell, git, delegation, schedule, orchestrator,
-plugins, and world are excluded.
+comms, a2a, task, and alarm. Shell, git, delegation, schedule, orchestrator, plugins,
+world, and `sub_agents` are excluded so depth-1 children cannot spawn further by default.
+Manager hard limits (`MAX_DEPTH=2`, `MAX_CHILDREN=5`) still apply if nesting is re-enabled.
 
 Override in `.hive/config.yaml`:
 
 ```yaml
 tools:
-  sub_agent_toolkits: ["file", "notepad"]  # custom allowlist; omit sub_agents to block further spawning
+  sub_agent_toolkits: ["file", "notepad"]  # custom allowlist
+  # add "sub_agents" only if you want depth-1 children to spawn grandchildren
 ```
 
 When `sub_agent_toolkits` is unset (`null`), the secure built-in default applies. Setting
-it explicitly can re-enable high-risk toolkits (e.g. shell) for sub-agents -- only do so
-if you accept the privilege-multiplication risk.
+it explicitly can re-enable nesting (`sub_agents`) or high-risk toolkits (e.g. shell) for
+sub-agents -- only do so if you accept the privilege-multiplication risk.
 
 ## Cycle Phases and Guards
 
@@ -326,10 +342,129 @@ daemon.hooks.on("suffering_changed", on_suffering)
 daemon.hooks.off("suffering_changed", on_suffering)
 ```
 
+## Observability (OpenTelemetry)
+
+The daemon can export lifecycle traces and metrics to any OTLP-compatible
+backend -- Grafana, Datadog, Jaeger, Honeycomb, or an OpenTelemetry Collector.
+It is **off by default** and requires the `otel` extra:
+
+```bash
+pip install 'hive-agent[otel]'
+```
+
+Enable it in `.hive/config.yaml` (restart-required):
+
+```yaml
+observability:
+  otel_enabled: true
+  otel_endpoint: http://localhost:4317   # OTLP gRPC endpoint
+  otel_service_name: hive-daemon         # service.name resource attribute
+  otel_export_interval_s: 30.0           # buffer flush interval
+```
+
+The exporter subscribes to the [lifecycle hooks](#lifecycle-hooks) and converts
+them into spans. Cycle spans parent their phase and goal spans, so a backend
+shows one trace per agent cycle:
+
+| Span | Emitted on | Key attributes |
+|------|-----------|----------------|
+| `hive.daemon.cycle` | `cycle_start` / `cycle_end` | `hive.agent_id`, `hive.cycle_num`, `hive.status` (`error` when the cycle result is `error`) |
+| `hive.daemon.phase.<phase>` | `phase_enter` / `phase_exit` | `hive.phase`, child of the cycle span |
+| `hive.goal.generated` / `hive.goal.completed` / `hive.goal.abandoned` | goal hooks | `hive.goal_id`, `hive.goal_objective` (truncated to 200 chars; `generated` only); `abandoned` is marked `error` |
+| `hive.agent.suffering` | `suffering_changed` | `hive.suffering_load`, `hive.suffering_stressors`, `hive.suffering_crisis` |
+| `hive.daemon.guard_failed` | `guard_failed` | `hive.guard`, `hive.phase`, status `error` |
+
+A cycle that fails mid-phase closes the open phase span (as an error) so trace
+trees stay well-formed. Metrics export on the same interval:
+
+| Metric | Type | Attributes |
+|--------|------|-----------|
+| `hive.daemon.cycles` | counter | `hive.agent_id`, `hive.result` |
+| `hive.daemon.goals` | counter | `hive.agent_id`, `hive.event` (`generated` / `completed` / `abandoned`) |
+| `hive.agent.suffering_load` | histogram | `hive.agent_id` |
+
+Spans are buffered and flushed every `otel_export_interval_s` seconds, plus one
+final flush on daemon shutdown. Export is **fire-and-forget**: if the backend
+is down the daemon keeps cycling, and if the `otel` extra is not installed the
+daemon logs one warning at startup and runs with export disabled.
+
+### Local Jaeger
+
+Jaeger v2 receives OTLP natively -- no collector needed for a local loop:
+
+```yaml
+# docker-compose.yml
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.17.0
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4317:4317"    # OTLP gRPC (matches the otel_endpoint default)
+      - "4318:4318"    # OTLP HTTP
+```
+
+```bash
+docker compose up -d
+hive start
+# Open http://localhost:16686 and select the "hive-daemon" service.
+```
+
+### OpenTelemetry Collector + Jaeger
+
+For fan-out to multiple backends (or tail sampling, batching, auth), put a
+collector between the daemon and Jaeger:
+
+```yaml
+# docker-compose.yml
+services:
+  otel-collector:
+    image: otel/opentelemetry-collector:0.157.0
+    volumes:
+      - ./otel-collector.yaml:/etc/otelcol/config.yaml
+    ports:
+      - "4317:4317"    # the daemon talks to the collector, not Jaeger directly
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/jaeger:2.17.0
+    ports:
+      - "16686:16686"  # Jaeger UI
+```
+
+```yaml
+# otel-collector.yaml -- receive OTLP from the daemon, forward traces to Jaeger.
+receivers:
+  otlp:
+    protocols:
+      grpc:
+
+exporters:
+  otlp:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+  debug:
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [otlp, debug]
+    metrics:
+      receivers: [otlp]
+      exporters: [debug]
+```
+
+Keep `otel_endpoint: http://localhost:4317` (now the collector). To ship to
+Datadog, Grafana Tempo, or another vendor instead, swap the collector's
+exporter block -- the daemon side speaks plain OTLP gRPC and needs no changes.
+
 ## Human-in-the-Loop Approvals
 
-Some tools should not run without a human's say-so. Enable approvals in
-`.hive/config.yaml` and mark which tools are gated:
+Approvals are **off by default**. Some tools should not run without a human's
+say-so. Enable approvals in `.hive/config.yaml` (or run
+`hive config --apply-secure`) and mark which tools are gated:
 
 ```yaml
 approval:
@@ -361,9 +496,10 @@ that sits unresolved too long.
 
 ## Guardrails
 
-Guardrails inspect content around the model -- a **pre-hook** on the task input and a
-**post-hook** on the final output (the model-I/O analog of lifecycle hooks). Enable
-them in `.hive/config.yaml`:
+Guardrails are **off by default**. They inspect content around the model -- a
+**pre-hook** on the task input and a **post-hook** on the final output (the
+model-I/O analog of lifecycle hooks). Enable them in `.hive/config.yaml` (or
+run `hive config --apply-secure` for the package-shipped production template):
 
 ```yaml
 guardrails:
@@ -489,6 +625,8 @@ diff = mgr.diff(checkpoint_a, checkpoint_b)
 ```
 
 A checkpoint captures: suffering state, active goals, agent identity, world state (balance, job, skills), and persona snapshot.
+
+**Resume restore scope:** on daemon restart (non-`fresh`), `resume_agents` applies the newest checkpoint's suffering and persona snapshots. Identity is restored from the checkpoint only when the on-disk identity file is missing. World economy state stays in `world_state.json` (not overwritten from the checkpoint -- job-holder invariants). Active goals resume from the SQLite store under `preserve_active_goals_on_restart` (checkpoint `goals_snapshot` is for audit/diff, not re-injection).
 
 ## Benchmarking
 

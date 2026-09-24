@@ -1,6 +1,7 @@
 """Hive CLI — start the hive, watch agents live, nudge them."""
 
 import asyncio
+import json
 import signal
 from datetime import datetime
 from pathlib import Path
@@ -11,6 +12,18 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+
+from hive.cli.backup import register as register_backup
+from hive.cli.clone import register as register_clone
+from hive.cli.jsonio import (
+    EXIT_ACTION_NEEDED,
+    EXIT_ERROR,
+    emit_error,
+    emit_json,
+    redact_pair,
+    redact_secrets,
+)
+from hive.cli.plugins_cmd import plugins_app
 
 app = typer.Typer(
     name="hive",
@@ -45,17 +58,127 @@ def _server_headers() -> dict[str, str]:
     return {"X-Hive-Key": key} if key else {}
 
 
-@app.command()
-def init() -> None:
-    """Initialize a new hive in the current directory."""
-    from hive.daemon.setup import initialize_hive
+def _resolve_cli_agent(agents: list[Any], agent_ref: str) -> Any:
+    """Exact agent_id or exact unique name; print and exit on miss/ambiguity."""
+    from hive.agents.resolve import resolve_agent
+    from hive.errors import AgentNotFoundError, AmbiguousAgentError
 
-    hive_dir = Path.cwd() / ".hive"
-    if hive_dir.exists():
-        console.print("[dim]Hive already initialized.[/dim]")
-        return
-    initialize_hive()
-    console.print("[green]✓ Hive initialized.[/green] Run `hive start` to bring agents alive.")
+    try:
+        return resolve_agent(agents, agent_ref)
+    except (AgentNotFoundError, AmbiguousAgentError) as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+
+
+def _resolve_cli_id_ref(candidate_ids: list[str], agent_ref: str, *, missing: str) -> str:
+    """Exact id or unique id-prefix (biography/journal short-id UX)."""
+    from hive.agents.resolve import resolve_unique_id_ref
+    from hive.errors import AgentNotFoundError, AmbiguousAgentError
+
+    try:
+        return resolve_unique_id_ref(candidate_ids, agent_ref)
+    except AmbiguousAgentError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+    except AgentNotFoundError:
+        console.print(f"[red]{missing}[/red]")
+        raise typer.Exit(1) from None
+
+
+def _create_cli_stt_provider(name: str | None = None) -> Any:
+    """Create an STT provider for CLI/voice paths with clear user-facing errors.
+
+    There is no dedicated ``hive voice`` command yet; call this helper from any
+    future voice CLI entrypoint (or host wrappers) so missing API keys /
+    unavailable backends surface as a red message + exit 1 instead of a
+    traceback. Library callers should catch ``RuntimeError`` from
+    :func:`hive.stt.create_stt_provider` directly.
+    """
+    from hive.stt import create_stt_provider
+
+    try:
+        return create_stt_provider(name)
+    except (RuntimeError, ValueError) as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(1) from e
+
+
+def _daemon_json_state(hive_dir: Path) -> dict[str, Any]:
+    """PID/pause state for ``status --json``. Never raises; absence is data."""
+    try:
+        from hive.daemon.pidfile import matches_daemon_pid, read_daemon_pid
+
+        pid_file = hive_dir / "daemon.pid"
+        pid: int | None = None
+        running = False
+        if pid_file.exists():
+            record = read_daemon_pid(pid_file)
+            if record is not None:
+                pid = record.pid
+                running = matches_daemon_pid(record)
+        return {
+            "running": running,
+            "pid": pid,
+            "paused": (hive_dir / "daemon.paused").exists(),
+            "stale_pid_file": pid_file.exists() and not running,
+        }
+    except Exception:
+        return {"running": False, "pid": None, "paused": False, "stale_pid_file": False}
+
+
+def _budget_json_state(hive_dir: Path) -> dict[str, Any] | None:
+    """Ledger budget snapshot for ``status --json``; None when unreadable."""
+    try:
+        from hive.daemon.budget import budget_snapshot_to_dict, read_budget_snapshot
+
+        return budget_snapshot_to_dict(read_budget_snapshot(hive_dir))
+    except Exception:
+        return None
+
+
+def _approval_arguments_json(raw: Any) -> Any:
+    """Parse an approval arguments JSON string, redacting secrets.
+
+    Non-JSON argument payloads pass through as the raw string.
+    """
+    if not isinstance(raw, str) or not raw:
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return raw
+    return redact_secrets(parsed)
+
+
+@app.command()
+def init(
+    yes: bool = typer.Option(
+        False,
+        "--yes",
+        "-y",
+        help="Skip prompts; use quick-start defaults (CI-safe)",
+    ),
+    secure: bool = typer.Option(
+        False,
+        "--secure",
+        help="Apply the package-shipped secure config template after init",
+    ),
+    profiles: str = typer.Option(
+        "",
+        "--profiles",
+        "-p",
+        help="Comma-separated profiles to recommend for hive start",
+    ),
+) -> None:
+    """Initialize a new hive (guided first-run wizard on TTY)."""
+    from hive.cli.wizard import run_init_wizard
+
+    run_init_wizard(
+        yes=yes,
+        secure=secure,
+        profiles=profiles or None,
+        console=console,
+    )
 
 
 @app.command()
@@ -164,6 +287,8 @@ def stop(
     import os
     import time
 
+    from hive.daemon.pidfile import matches_daemon_pid, pid_is_alive, read_daemon_pid
+
     hive_dir = Path.cwd() / ".hive"
     pid_file = hive_dir / "daemon.pid"
 
@@ -171,20 +296,28 @@ def stop(
         console.print("[yellow]No daemon.pid found. Daemon may not be running.[/yellow]")
         raise typer.Exit(1)
 
-    try:
-        pid = int(pid_file.read_text().strip())
-    except ValueError:
+    record = read_daemon_pid(pid_file)
+    if record is None:
         console.print("[red]Invalid daemon.pid file.[/red]")
         pid_file.unlink(missing_ok=True)
         raise typer.Exit(1)
 
-    # Check if process is alive
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
+    pid = record.pid
+    if not pid_is_alive(pid):
         console.print("[yellow]Daemon process not found. Cleaning up stale pidfile.[/yellow]")
         pid_file.unlink(missing_ok=True)
         raise typer.Exit(0)
+
+    if not matches_daemon_pid(record):
+        console.print(
+            f"[yellow]PID {pid} is alive but is not this hive daemon "
+            "(identity mismatch / recycled PID). Cleaning up stale pidfile.[/yellow]"
+        )
+        pid_file.unlink(missing_ok=True)
+        raise typer.Exit(0)
+
+    try:
+        os.kill(pid, 0)
     except PermissionError:
         console.print(f"[red]No permission to signal PID {pid}.[/red]")
         raise typer.Exit(1)
@@ -208,6 +341,14 @@ def stop(
             raise typer.Exit(0)
         time.sleep(0.5)
 
+    # Re-check identity before SIGKILL so a recycled PID is never hard-killed.
+    if not matches_daemon_pid(record):
+        console.print(
+            f"[yellow]PID {pid} no longer matches daemon identity; skipping SIGKILL.[/yellow]"
+        )
+        pid_file.unlink(missing_ok=True)
+        raise typer.Exit(0)
+
     console.print(f"[red]Daemon did not exit within {timeout}s. Sending SIGKILL...[/red]")
     try:
         os.kill(pid, signal.SIGKILL)
@@ -228,32 +369,38 @@ def restart(
     import os
     import time as _time
 
+    from hive.daemon.pidfile import matches_daemon_pid, pid_is_alive, read_daemon_pid
+
     hive_dir = Path.cwd() / ".hive"
     pid_file = hive_dir / "daemon.pid"
 
-    # Stop existing daemon if running
+    # Stop existing daemon if running (identity-checked; never signal a recycled PID)
     if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip())
-            os.kill(pid, 0)
-            console.print(f"[yellow]Stopping daemon (PID {pid})...[/yellow]")
-            os.kill(pid, signal.SIGTERM)
-            deadline = _time.monotonic() + timeout
-            while _time.monotonic() < deadline:
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                _time.sleep(0.5)
-            else:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+        record = read_daemon_pid(pid_file)
+        if record is None or not pid_is_alive(record.pid) or not matches_daemon_pid(record):
             pid_file.unlink(missing_ok=True)
-            console.print("[green]Daemon stopped.[/green]")
-        except (ValueError, ProcessLookupError, PermissionError):
-            pid_file.unlink(missing_ok=True)
+        else:
+            pid = record.pid
+            try:
+                console.print(f"[yellow]Stopping daemon (PID {pid})...[/yellow]")
+                os.kill(pid, signal.SIGTERM)
+                deadline = _time.monotonic() + timeout
+                while _time.monotonic() < deadline:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    _time.sleep(0.5)
+                else:
+                    if matches_daemon_pid(record):
+                        try:
+                            os.kill(pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                pid_file.unlink(missing_ok=True)
+                console.print("[green]Daemon stopped.[/green]")
+            except (ProcessLookupError, PermissionError):
+                pid_file.unlink(missing_ok=True)
 
     # Start new daemon
     start(heartbeat=heartbeat, profiles=profiles, fresh=fresh)
@@ -272,23 +419,24 @@ def daemon_status(ctx: typer.Context) -> None:
     """Show daemon health: PID, uptime, cycles, budget, agents."""
     if ctx.invoked_subcommand is not None:
         return
-    import os
 
     import httpx
+
+    from hive.daemon.pidfile import matches_daemon_pid, read_daemon_pid
 
     hive_dir = Path.cwd() / ".hive"
     pid_file = hive_dir / "daemon.pid"
 
-    # Check PID file
+    # Check PID file (bound to process start identity when present)
     pid = None
     pid_alive = False
     if pid_file.exists():
-        try:
-            pid = int(pid_file.read_text().strip())
-            os.kill(pid, 0)
+        record = read_daemon_pid(pid_file)
+        if record is not None and matches_daemon_pid(record):
+            pid = record.pid
             pid_alive = True
-        except (ValueError, ProcessLookupError, PermissionError):
-            pass
+        elif record is not None:
+            pid = record.pid
 
     if not pid_alive:
         console.print(
@@ -468,17 +616,51 @@ def daemon_resume() -> None:
 
 
 @app.command()
-def status() -> None:
+def status(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
     """Show who's alive, suffering levels, current goals."""
+    from hive.agents.state import AgentState
     from hive.memory.store import HiveStore
 
     hive_dir = Path.cwd() / ".hive"
     if not hive_dir.exists():
+        if json_output:
+            emit_error("Run `hive init` first.")
         console.print("[red]Run `hive init` first.[/red]")
         raise typer.Exit(1)
 
     store = HiveStore(hive_dir / "hive.db")
-    agents = asyncio.run(store.list_agents())
+
+    async def _fetch_status_data() -> tuple[list[AgentState], dict[str, str]]:
+        agents = await store.list_agents()
+        goals_map = await store.get_active_goals_map()
+        return agents, goals_map
+
+    agents, goals_map = asyncio.run(_fetch_status_data())
+
+    if json_output:
+        emit_json(
+            {
+                "agents": [
+                    {
+                        "agent_id": a.agent_id,
+                        "name": a.name,
+                        "role": a.role,
+                        "model": a.model,
+                        "status": a.status.value if hasattr(a.status, "value") else a.status,
+                        "goal": goals_map.get(a.agent_id),
+                        "spawned_by": a.spawned_by,
+                        "spawned_at": a.spawned_at.isoformat() if a.spawned_at else None,
+                        "cycles_lived": a.cycles_lived,
+                    }
+                    for a in agents
+                ],
+                "daemon": _daemon_json_state(hive_dir),
+                "budget": _budget_json_state(hive_dir),
+            }
+        )
+        return
 
     if not agents:
         console.print("[dim]No agents. Run `hive start` to bring them alive.[/dim]")
@@ -501,8 +683,8 @@ def status() -> None:
     }
 
     for a in agents:
-        goal = asyncio.run(store.get_active_goal(a.agent_id))
-        goal_text = goal["objective"][:40] if goal else "-"
+        objective = goals_map.get(a.agent_id)
+        goal_text = objective[:40] if objective is not None else "-"
         status_val = a.status.value if hasattr(a.status, "value") else a.status
         styled = status_styles.get(status_val, status_val)
         name_display = f"[sub] {a.name}" if a.spawned_by else a.name
@@ -559,14 +741,7 @@ def kill(agent: str = typer.Argument(help="Agent name or ID to terminate")) -> N
 
     store = HiveStore(hive_dir / "hive.db")
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     asyncio.run(store.update_agent_status(target.agent_id, AgentStatus.DEAD))
     console.print(f"[red]✗ Killed[/red] {target.name} ({target.agent_id})")
@@ -588,14 +763,7 @@ def edit(
 
     store = HiveStore(hive_dir / "hive.db")
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     changes = []
     if model:
@@ -647,14 +815,7 @@ def pause(
         raise typer.Exit(1)
 
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     asyncio.run(store.update_agent_status(target.agent_id, AgentStatus.PAUSED))
     console.print(f"[yellow]Paused[/yellow] {target.name}")
@@ -691,14 +852,7 @@ def resume(
         raise typer.Exit(1)
 
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     if target.status != AgentStatus.PAUSED:
         console.print(f"[yellow]{target.name} is {target.status.value}, not paused.[/yellow]")
@@ -723,14 +877,7 @@ def history(
 
     store = HiveStore(hive_dir / "hive.db")
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     goals = asyncio.run(store.list_agent_goals(target.agent_id, limit=limit))
     if not goals:
@@ -772,14 +919,7 @@ def nudge(
 
     store = HiveStore(hive_dir / "hive.db")
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent)
 
     nudge_id = f"nudge-{uuid4().hex[:8]}"
     asyncio.run(store.save_nudge(nudge_id, target.agent_id, message))
@@ -831,6 +971,7 @@ def watch(
     async def _build_dashboard() -> Layout:
         agents = await store.list_agents()
         alive = [a for a in agents if a.is_alive()]
+        goals_map = await store.get_active_goals_map()
 
         agent_table = Table(box=None, show_edge=False, pad_edge=False)
         agent_table.add_column("Agent", style="cyan", width=18)
@@ -848,8 +989,8 @@ def watch(
         }
 
         for a in alive:
-            goal = await store.get_active_goal(a.agent_id)
-            goal_text = goal["objective"][:35] if goal else "-"
+            objective = goals_map.get(a.agent_id)
+            goal_text = objective[:35] if objective is not None else "-"
             sv = a.status.value if hasattr(a.status, "value") else a.status
             styled = status_styles.get(sv, sv)
             name_display = a.name
@@ -1076,71 +1217,246 @@ def config(
     validate_only: bool = typer.Option(False, "--validate", help="Validate config only"),
     effective: bool = typer.Option(False, "--effective", help="Show effective config (disk + env)"),
     persisted: bool = typer.Option(False, "--persisted", help="Show persisted YAML only"),
-    live: bool = typer.Option(False, "--live", help="Show in-process live config cache"),
+    live: bool = typer.Option(False, "--live", help="Show API process/embedded-daemon config"),
+    explain: bool = typer.Option(
+        False,
+        "--explain",
+        help="List config sections, or explain a key/section path",
+    ),
+    secure_template: bool = typer.Option(
+        False,
+        "--secure-template",
+        help="Print the canonical package-shipped secure template path",
+    ),
+    apply_secure: bool = typer.Option(
+        False,
+        "--apply-secure",
+        help="Merge the package-shipped secure template into persisted config",
+    ),
+    json_output: bool = typer.Option(
+        False, "--json", help="Emit machine-readable JSON (secret values redacted)"
+    ),
 ) -> None:
-    """View, set, or validate Hive configuration.
-
-    Examples:
-        hive config                          # Show persisted config
-        hive config --effective              # Disk + env overrides
-        hive config --live                   # In-process cache (when daemon ran)
-        hive config daemon.heartbeat         # Show a specific key
-        hive config daemon.heartbeat 30      # Set a value
-        hive config --validate               # Validate config
-    """
+    """View, set, validate, explain, or apply secure Hive configuration."""
     import yaml
 
+    from hive.agents.profile import secure_config_template_path
+    from hive.cli.config_catalog import (
+        explain_payload,
+        format_explain_text,
+        format_sections_text,
+        load_effective_config,
+        sections_payload,
+    )
     from hive.config import (
         apply_config_patch,
+        config_reload_summary,
         config_truth_views,
-        load_config,
+        is_daemon_running,
     )
+
+    exclusive = [validate_only, effective, persisted, live, secure_template, apply_secure, explain]
+    if sum(exclusive) > 1:
+        console.print("[red]Choose exactly one config view/action at a time.[/red]")
+        raise typer.Exit(1)
+    if (key or value) and any(
+        [validate_only, effective, persisted, live, secure_template, apply_secure]
+    ):
+        console.print("[red]Choose exactly one config view/action at a time.[/red]")
+        raise typer.Exit(1)
+    if explain and value:
+        console.print("[red]--explain does not take a value; pass a key path only.[/red]")
+        raise typer.Exit(1)
+
+    template_path = secure_config_template_path()
+    if secure_template:
+        if json_output:
+            emit_json({"secure_template": str(template_path)})
+            return
+        typer.echo(str(template_path))
+        return
+
+    if explain:
+        hive_dir = Path.cwd() / ".hive"
+        explain_dir = hive_dir if hive_dir.exists() else None
+        cfg = load_effective_config(explain_dir)
+        if not key:
+            if json_output:
+                emit_json(sections_payload())
+                return
+            console.print(format_sections_text())
+            return
+        try:
+            if json_output:
+                payload = explain_payload(key, cfg, hive_dir=explain_dir)
+                # Redact secret current values (e.g. server.api_key).
+                if "current" in payload:
+                    leaf = key.rsplit(".", 1)[-1]
+                    payload["current"] = redact_pair(leaf, payload["current"])
+                    payload["default"] = redact_pair(leaf, payload["default"])
+                emit_json(payload)
+                return
+            console.print(format_explain_text(key, cfg, hive_dir=explain_dir))
+        except KeyError:
+            if json_output:
+                emit_error(f"Unknown config path: {key}")
+            console.print(f"[red]Unknown config path: {key}[/red]")
+            raise typer.Exit(1)
+        return
 
     hive_dir = Path.cwd() / ".hive"
     if not hive_dir.exists():
+        if json_output:
+            emit_error("No .hive directory. Run `hive init` first.")
         console.print("[red]No .hive directory. Run `hive init` first.[/red]")
         raise typer.Exit(1)
 
-    config_path = hive_dir / "config.yaml"
-
     if validate_only:
         try:
-            from hive.config import load_config
+            from hive.config import HiveConfig
 
-            cfg = load_config(hive_dir)
-            console.print("[green]Config is valid.[/green]")
-            if (
+            cfg = HiveConfig.load(hive_dir)
+            unlimited_budget = (
                 cfg.daemon.warn_unlimited_budget
                 and cfg.daemon.budget_usd <= 0
                 and cfg.daemon.budget_tokens <= 0
-            ):
+            )
+            if json_output:
+                warnings: list[str] = []
+                if unlimited_budget:
+                    warnings.append("daemon budget is unlimited (budget_usd=0 and budget_tokens=0)")
+                emit_json({"valid": True, "warnings": warnings})
+                return
+            console.print("[green]Config is valid.[/green]")
+            if unlimited_budget:
                 console.print(
                     "[yellow]Warning: daemon budget is unlimited "
                     "(budget_usd=0 and budget_tokens=0). "
                     "Set non-zero limits for production kill-switch.[/yellow]"
                 )
         except Exception as e:
+            if json_output:
+                emit_error(f"Config error: {e}")
             console.print(f"[red]Config error: {e}[/red]")
             raise typer.Exit(1)
         return
 
-    if effective or persisted or live:
+    if apply_secure:
+        try:
+            template_data = yaml.safe_load(template_path.read_text()) or {}
+            current_data = config_truth_views(hive_dir)["persisted"]
+            current_server = current_data.get("server")
+            current_api_key = (
+                current_server.get("api_key") if isinstance(current_server, dict) else None
+            )
+            if current_api_key:
+                template_data.setdefault("server", {})["api_key"] = current_api_key
+            _, reload_status = apply_config_patch(hive_dir, template_data)
+        except Exception as e:
+            if json_output:
+                emit_error(f"Could not apply secure template: {e}")
+            console.print(f"[red]Could not apply secure template: {e}[/red]")
+            raise typer.Exit(1) from e
+
+        summary = config_reload_summary(
+            reload_status,
+            daemon_running=is_daemon_running(hive_dir),
+        )
+        if json_output:
+            emit_json(
+                {
+                    "applied": str(template_path),
+                    "restart_required": summary["restart_required"],
+                    "message": summary["message"],
+                }
+            )
+            if summary["restart_required"]:
+                raise typer.Exit(EXIT_ACTION_NEEDED)
+            return
+        console.print(f"[green]Applied secure template:[/green] {template_path}")
+        style = "yellow" if summary["restart_required"] else "dim"
+        console.print(f"[{style}]{summary['message']}[/{style}]")
+        console.print(
+            "[dim]Set a real HIVE_API_KEY (or server.api_key), then run "
+            "`hive config --validate` and `hive doctor`.[/dim]"
+        )
+        if summary["restart_required"]:
+            raise typer.Exit(2)
+        return
+
+    if live:
+        import httpx
+
+        try:
+            response = httpx.get(
+                f"{_server_base_url()}/config",
+                headers=_server_headers(),
+                timeout=2.0,
+            )
+        except httpx.HTTPError:
+            response = None
+        if response is None or response.status_code != 200:
+            detail = f" (HTTP {response.status_code})" if response is not None else ""
+            unavailable = (
+                "Live config is process memory and is unavailable"
+                f"{detail}. Start `hive serve` (use `--with-daemon` for daemon "
+                "state), or query GET /config directly. A standalone `hive start` "
+                "process does not expose its live snapshot."
+            )
+            if json_output:
+                emit_error(unavailable)
+            console.print(f"[yellow]{unavailable}[/yellow]")
+            raise typer.Exit(1)
+        remote_views = response.json()
+        payload = remote_views.get("live")
+        if payload is None:
+            if json_output:
+                emit_error("The API reported no live config snapshot.")
+            console.print("[yellow]The API reported no live config snapshot.[/yellow]")
+            raise typer.Exit(1)
+        if json_output:
+            emit_json(redact_secrets(remote_views))
+            return
+        source = remote_views.get("live_source") or "api"
+        console.print(
+            Panel(
+                yaml.dump(payload, default_flow_style=False).strip(),
+                title=f"Live Configuration ({source} via REST)",
+                border_style="blue",
+            )
+        )
+        pending = remote_views.get("pending_restart_fields") or []
+        if pending:
+            console.print(
+                "[yellow]Pending restart-required differences: " + ", ".join(pending) + "[/yellow]"
+            )
+        profile_view = (remote_views.get("profiles") or {}).get("live")
+        if profile_view:
+            console.print(
+                f"[dim]Profiles: {profile_view['path']} (source: {profile_view['source']})[/dim]"
+            )
+        return
+
+    if effective or persisted:
         views = config_truth_views(hive_dir)
         if effective:
             payload = views["effective"]
+            view_name = "effective"
             title = "Effective Configuration (disk + env)"
-        elif persisted:
-            payload = views["persisted"]
-            title = "Persisted Configuration (YAML only)"
         else:
-            payload = views["live"]
-            title = "Live Configuration (in-process cache)"
-            if payload is None:
-                console.print(
-                    "[yellow]No live config cache in this process. "
-                    "Use --effective for disk+env values.[/yellow]"
-                )
-                raise typer.Exit(0)
+            payload = views["persisted"]
+            view_name = "persisted"
+            title = "Persisted Configuration (YAML only)"
+        if json_output:
+            emit_json(
+                {
+                    "view": view_name,
+                    "config": redact_secrets(payload),
+                    "restart_required_fields": views["restart_required_fields"],
+                    "profiles": views["profiles"],
+                }
+            )
+            return
         console.print(
             Panel(
                 yaml.dump(payload, default_flow_style=False).strip(),
@@ -1156,20 +1472,24 @@ def config(
                 + ("..." if len(restart_fields) > 8 else "")
                 + "[/dim]"
             )
+        if effective:
+            profile_view = views["profiles"]["effective"]
+            console.print(
+                f"[dim]Profiles: {profile_view['path']} (source: {profile_view['source']})[/dim]"
+            )
         return
 
-    # Load current config
-    data: dict[str, Any] = {}
-    if config_path.exists():
-        with open(config_path) as f:
-            data = yaml.safe_load(f) or {}
+    views = config_truth_views(hive_dir)
+    data: dict[str, Any] = views["persisted"]
 
     if not key:
-        # Show all config
+        if json_output:
+            emit_json(redact_secrets(views))
+            return
         console.print(
             Panel(
                 yaml.dump(data, default_flow_style=False).strip(),
-                title="Hive Configuration",
+                title="Persisted Configuration (YAML only)",
                 border_style="blue",
             )
         )
@@ -1184,9 +1504,14 @@ def config(
             if isinstance(current, dict) and part in current:
                 current = current[part]
             else:
+                if json_output:
+                    emit_error(f"Key not found: {key}")
                 console.print(f"[red]Key not found: {key}[/red]")
                 raise typer.Exit(1)
-        console.print(f"[bold]{key}[/bold]: {current}")
+        if json_output:
+            emit_json({"key": key, "value": redact_pair(parts[-1], current), "view": "persisted"})
+            return
+        console.print(f"[bold]{key}[/bold] (persisted): {current}")
         return
 
     # Set value via shared patch helper (same logic as REST PATCH /config)
@@ -1211,24 +1536,35 @@ def config(
 
     try:
         _, reload_status = apply_config_patch(hive_dir, patch)
-        load_config(hive_dir)
     except Exception as e:
+        if json_output:
+            emit_error(f"Invalid config: {e}")
         console.print(f"[red]Invalid config: {e}[/red]")
         raise typer.Exit(1)
 
-    console.print(f"[green]Set {key} = {cast_value}[/green]")
-    restart_keys = [k for k, status in reload_status.items() if status == "restart_required"]
-    if restart_keys:
-        console.print(
-            "[yellow]Restart required for: "
-            + ", ".join(restart_keys)
-            + " — run `hive restart`.[/yellow]"
+    summary = config_reload_summary(
+        reload_status,
+        daemon_running=is_daemon_running(hive_dir),
+    )
+    if json_output:
+        emit_json(
+            {
+                "set": key,
+                "value": redact_pair(parts[-1], cast_value),
+                "restart_required": summary["restart_required"],
+                "message": summary["message"],
+            }
         )
-    applied_keys = [k for k, status in reload_status.items() if status == "applied"]
-    if applied_keys:
-        console.print(
-            "[dim]Hot-reload on next daemon heartbeat: " + ", ".join(applied_keys) + "[/dim]"
-        )
+        # Exit 2 means the write succeeded, but a running daemon still needs restart.
+        if summary["restart_required"]:
+            raise typer.Exit(EXIT_ACTION_NEEDED)
+        return
+    console.print(f"[green]Set {key} = {cast_value} in persisted config.[/green]")
+    style = "yellow" if summary["restart_required"] else "dim"
+    console.print(f"[{style}]{summary['message']}[/{style}]")
+    # Exit 2 means the write succeeded, but a running daemon still needs restart.
+    if summary["restart_required"]:
+        raise typer.Exit(2)
 
 
 @app.command()
@@ -1236,13 +1572,18 @@ def profiles(
     name: str = typer.Argument("", help="Profile name to inspect"),
 ) -> None:
     """List available agent profiles or inspect one."""
-    from hive.agents.profile import resolve_profiles_dir
+    from hive.agents.profile import profile_directory_info
 
     hive_dir = Path.cwd() / ".hive"
-    profiles_dir = resolve_profiles_dir(hive_dir if hive_dir.exists() else None)
+    info = profile_directory_info(hive_dir if hive_dir.exists() else None)
+    profiles_dir = info.path
     if not profiles_dir.exists():
-        console.print("[yellow]No profiles directory found.[/yellow]")
+        console.print(
+            f"[yellow]No profiles directory found: {profiles_dir} (source: {info.source}).[/yellow]"
+        )
         raise typer.Exit(1)
+
+    console.print(f"[dim]Profiles: {profiles_dir} (source: {info.source})[/dim]")
 
     if name:
         # Show specific profile (name only -- reject path separators)
@@ -1311,7 +1652,9 @@ def replay(session_id: str = typer.Argument(help="Session ID to replay")) -> Non
 
 
 @app.command()
-def runs() -> None:
+def runs(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
     """List all recorded runs with summary stats."""
     from hive.config import resolve_logs_dir
     from hive.logging.reader import LogReader
@@ -1320,6 +1663,24 @@ def runs() -> None:
     logs_dir = resolve_logs_dir(hive_dir if hive_dir.exists() else Path.cwd() / ".hive")
     reader = LogReader(logs_dir)
     all_runs = reader.list_runs()
+
+    if json_output:
+        emit_json(
+            {
+                "runs": [
+                    {
+                        "run_id": r.run_id,
+                        "started_at": r.started_at.isoformat(),
+                        "heartbeat": r.heartbeat,
+                        "profiles": r.profiles,
+                        "agents_spawned": r.agents_spawned,
+                        "agent_count": len(r.agents_spawned),
+                    }
+                    for r in all_runs
+                ]
+            }
+        )
+        return
 
     if not all_runs:
         console.print("[dim]No runs recorded yet. Start the hive to create a run.[/dim]")
@@ -1541,7 +1902,10 @@ def _render_budget_panel(data: dict[str, Any], *, source: str = "") -> None:
 
 
 @budget_app.callback(invoke_without_command=True)
-def budget_status(ctx: typer.Context) -> None:
+def budget_status(
+    ctx: typer.Context,
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
     """Show daemon-level cost budget status."""
     if ctx.invoked_subcommand is not None:
         return
@@ -1554,23 +1918,42 @@ def budget_status(ctx: typer.Context) -> None:
     try:
         resp = httpx.get(f"{_server_base_url()}/budget", headers=_server_headers(), timeout=5)
         if resp.status_code == 200:
-            _render_budget_panel(resp.json(), source="REST")
+            data = resp.json()
+            if json_output:
+                data["source"] = "rest"
+                emit_json(data)
+                if data.get("exceeded"):
+                    raise typer.Exit(EXIT_ERROR)
+                return
+            _render_budget_panel(data, source="REST")
             return
     except httpx.ConnectError:
         pass
+    except typer.Exit:
+        raise
     except Exception as e:
+        if json_output:
+            emit_error(str(e))
         console.print(f"[red]Error: {e}[/red]")
         return
 
     if not hive_dir.exists():
+        if json_output:
+            emit_error("REST server not reachable and no .hive directory. Run `hive init` first.")
         console.print(
             "[yellow]REST server not reachable and no .hive directory. "
             "Run `hive init` first.[/yellow]"
         )
         return
 
-    summary = read_budget_snapshot(hive_dir)
-    _render_budget_panel(budget_snapshot_to_dict(summary), source="standalone ledger")
+    data = budget_snapshot_to_dict(read_budget_snapshot(hive_dir))
+    if json_output:
+        data["source"] = "standalone"
+        emit_json(data)
+        if data.get("exceeded"):
+            raise typer.Exit(EXIT_ERROR)
+        return
+    _render_budget_panel(data, source="standalone ledger")
     console.print(
         "[dim]Read-only snapshot from .hive/budget.json + config limits. "
         "Running daemon may differ until next persist.[/dim]"
@@ -1669,23 +2052,7 @@ def biography(
 
     writer = LifeDirectoryWriter(hive_dir)
     agent_ids = writer.list_lives()
-
-    exact = [aid for aid in agent_ids if aid == agent]
-    if exact:
-        target = exact[0]
-    else:
-        prefix = [aid for aid in agent_ids if aid.startswith(agent)]
-        if len(prefix) == 1:
-            target = prefix[0]
-        elif len(prefix) > 1:
-            console.print(f"[red]Ambiguous match for '{agent}': {prefix}[/red]")
-            raise typer.Exit(1)
-        else:
-            target = None
-
-    if not target:
-        console.print(f"[red]No life record found for: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_id_ref(agent_ids, agent, missing=f"No life record found for: {agent}")
 
     bio = writer.read_biography(target)
     if not bio:
@@ -1705,6 +2072,11 @@ def benchmark(
     ),
     cycles: int = typer.Option(5, "--cycles", "-c", help="Cycles per model"),
     runs: int = typer.Option(1, "--runs", "-n", help="Runs per model"),
+    timeout: float = typer.Option(
+        0.0,
+        "--timeout",
+        help="Per-run timeout in seconds (0 = none; timed-out runs count as errors)",
+    ),
     output: str = typer.Option("", "--output", "-o", help="Save JSON results to file"),
 ) -> None:
     """Compare models on the same scenario."""
@@ -1718,11 +2090,16 @@ def benchmark(
 
     model_list = [m.strip() for m in models.split(",")]
     runner = BenchmarkRunner(hive_dir)
+    per_run_timeout = timeout if timeout > 0 else None
 
     if task:
-        result = asyncio.run(runner.run_task_benchmark(model_list, task=task, runs=runs))
+        result = asyncio.run(
+            runner.run_task_benchmark(model_list, task=task, runs=runs, timeout=per_run_timeout)
+        )
     else:
-        result = asyncio.run(runner.run_goal_benchmark(model_list, cycles=cycles, runs=runs))
+        result = asyncio.run(
+            runner.run_goal_benchmark(model_list, cycles=cycles, runs=runs, timeout=per_run_timeout)
+        )
 
     report = BenchmarkReport(result)
     report.print_table(console)
@@ -1762,12 +2139,33 @@ def export(
 
 
 @app.command()
-def doctor() -> None:
+def doctor(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
     """Check environment health and diagnose common issues."""
     from hive.daemon.diagnostics import run_all_checks
 
     hive_dir = Path.cwd() / ".hive"
     checks = run_all_checks(hive_dir)
+
+    if json_output:
+        counts = {"ok": 0, "warn": 0, "fail": 0}
+        for c in checks:
+            counts[c.status] += 1
+        emit_json(
+            {
+                "checks": [
+                    {"name": c.name, "status": c.status, "message": c.message, "fix": c.fix}
+                    for c in checks
+                ],
+                "summary": {**counts, "total": len(checks)},
+            }
+        )
+        if counts["fail"]:
+            raise typer.Exit(EXIT_ERROR)
+        if counts["warn"]:
+            raise typer.Exit(EXIT_ACTION_NEEDED)
+        return
 
     status_icons = {
         "ok": "[green]OK[/green]",
@@ -1796,7 +2194,14 @@ def doctor() -> None:
     if fails:
         console.print(f"\n[red]{fails} critical issue(s) found.[/red]")
         raise typer.Exit(1)
-    console.print("\n[green]All checks passed or optional.[/green]")
+    warnings = sum(1 for c in checks if c.status == "warn")
+    if warnings:
+        console.print(
+            "\n[yellow]No critical issues; "
+            f"review {warnings} warning(s) before production.[/yellow]"
+        )
+    else:
+        console.print("\n[green]All checks passed.[/green]")
 
 
 @app.command()
@@ -1813,16 +2218,9 @@ def journal(
 
     manager = NotepadManager(hive_dir)
     agents_with_journals = manager.list_agents_with_journals()
-
-    target = None
-    for aid in agents_with_journals:
-        if aid == agent or aid.startswith(agent):
-            target = aid
-            break
-
-    if not target:
-        console.print(f"[red]No notepad found for: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_id_ref(
+        agents_with_journals, agent, missing=f"No notepad found for: {agent}"
+    )
 
     content = manager.read(target)
     if not content.strip():
@@ -1877,17 +2275,10 @@ def messages(
         console.print("[red]Run `hive init` first.[/red]")
         raise typer.Exit(1)
 
-    a2a = A2AStore(hive_dir)
     store = HiveStore(hive_dir / "hive.db")
+    a2a = A2AStore(hive_dir, store=store)
     agents = asyncio.run(store.list_agents())
-    target = None
-    for a in agents:
-        if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-            target = a.agent_id
-            break
-    if not target:
-        console.print(f"[red]Agent not found: {agent}[/red]")
-        raise typer.Exit(1)
+    target = _resolve_cli_agent(agents, agent).agent_id
 
     if outbox:
         msgs = asyncio.run(a2a.get_outbox(target))
@@ -1928,16 +2319,13 @@ def threads(
         console.print("[red]Run `hive init` first.[/red]")
         raise typer.Exit(1)
 
-    a2a = A2AStore(hive_dir)
     store = HiveStore(hive_dir / "hive.db")
+    a2a = A2AStore(hive_dir, store=store)
     agents = asyncio.run(store.list_agents())
 
     target_ids = []
     if agent:
-        for a in agents:
-            if a.agent_id == agent or a.name == agent or a.agent_id.startswith(agent):
-                target_ids.append(a.agent_id)
-                break
+        target_ids.append(_resolve_cli_agent(agents, agent).agent_id)
     else:
         target_ids = [a.agent_id for a in agents]
 
@@ -2301,18 +2689,47 @@ def serve(
 
 
 @app.command()
-def approvals() -> None:
+def approvals(
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+) -> None:
     """List all pending human-in-the-loop tool approvals."""
     from hive.memory.store import HiveStore
 
     hive_dir = Path.cwd() / ".hive"
     if not hive_dir.exists():
+        if json_output:
+            emit_error("Run `hive init` first.")
         console.print("[red]Run `hive init` first.[/red]")
         raise typer.Exit(1)
 
     store = HiveStore(hive_dir / "hive.db")
     asyncio.run(store.initialize())
     pending = asyncio.run(store.list_all_pending_approvals())
+
+    if json_output:
+        emit_json(
+            {
+                "pending": [
+                    {
+                        "approval_id": a["approval_id"],
+                        "agent_id": a["agent_id"],
+                        "tool_name": a["tool_name"],
+                        "arguments": _approval_arguments_json(a.get("arguments", "")),
+                        "created_at": a.get("created_at"),
+                        "session_id": a.get("session_id"),
+                        "goal_id": a.get("goal_id"),
+                        "cycle_created": a.get("cycle_created"),
+                    }
+                    for a in pending
+                ],
+                "count": len(pending),
+            }
+        )
+        # Pending approvals mean a human must act -- signal action-needed to scripts.
+        if pending:
+            raise typer.Exit(EXIT_ACTION_NEEDED)
+        return
+
     if not pending:
         console.print("[dim]No pending approvals.[/dim]")
         return
@@ -2364,6 +2781,11 @@ def deny(
 ) -> None:
     """Deny a pending tool call. The agent sees the denial and re-plans."""
     _resolve_approval_cli(approval_id, "deny", reason or None)
+
+
+app.add_typer(plugins_app, name="plugins")
+register_backup(app)
+register_clone(app)
 
 
 agent_app = typer.Typer(

@@ -1,32 +1,103 @@
 # CLI Quickstart
 
-Run Hive as an autonomous agent OS from your terminal.
+Run Hive as an autonomous agent OS from your terminal. Use the production path
+first; simulations and demos are separate below.
 
-## Initialize
+## Safe production path
+
+### 1. Initialize
 
 ```bash
 hive init
 ```
 
-Creates a `.hive/` directory with configuration and database.
-
-## Run the Survival Demo
-
-The fastest way to see Hive in action:
+On a TTY, `hive init` offers a first-run menu: `[1] Quick start`, `[2] Secure`,
+`[3] Custom profiles`. Non-interactive environments (CI, pipes) skip prompts and
+use quick start. Useful flags:
 
 ```bash
-hive demo survival
+hive init --yes                 # quick start, no prompts
+hive init --secure              # init + apply secure template
+hive init --profiles coder,researcher
 ```
 
-3 agents spawn with different personalities -- a methodical coder, a reckless gambler, and a contemplative philosopher. They compete in a simulated economy for 30 cycles (~90 seconds). Watch suffering bars diverge, journal entries get more desperate, and the gambler lose their money.
+Creates a `.hive/` directory with configuration and database, checks for a
+model API key (`ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY`), and
+prints a next-steps panel.
 
-## Start Your Own Simulation
+### 2. Apply the secure template
+
+Global defaults remain local-first: guardrails and approval are off, budgets are
+unlimited, and event-log fsync is off. Merge the package-shipped production
+template without changing those global defaults (or pass `--secure` to
+`hive init`):
 
 ```bash
-hive start -p coder,gambler,philosopher
+hive config --apply-secure
 ```
 
-Spawns agents from YAML profiles and starts the daemon heartbeat loop.
+The command enables guardrails and approval, sets sample USD/token ceilings with
+budget persistence, enables event-log fsync, and keeps shell environment
+passthrough, developer commands, and plugins disabled. Adjust the sample budgets
+for your workload.
+
+The canonical example is installed inside the `hive` package. To inspect or copy
+its real path:
+
+```bash
+hive config --secure-template
+# For a brand-new config, copying is also valid:
+cp "$(hive config --secure-template)" .hive/config.yaml
+```
+
+The template leaves `server.api_key` empty so non-loopback binds fail closed.
+Before exposing REST, set a secret. Prefer an environment variable so the key
+is not written to YAML:
+
+```bash
+export HIVE_API_KEY='replace-with-a-random-secret'
+```
+
+### 3. Validate and diagnose
+
+```bash
+hive config --validate
+hive doctor
+```
+
+`hive doctor` reports guardrails, approval, API-key posture, spend budgets,
+budget persistence, event-log fsync, risky shell/developer/plugin opt-ins,
+profile source, and restart policy. Warnings do not fail the command; critical
+problems such as invalid config, a stale daemon PID, or an unreadable budget
+ledger do.
+
+Config views have distinct meanings:
+
+```bash
+hive config               # persisted YAML only
+hive config --effective   # persisted YAML + .env/environment overrides
+hive config --live        # API process or embedded-daemon memory via REST
+```
+
+`--live` requires a reachable `hive serve`; a standalone `hive start` process
+does not expose its memory. `GET /config` reports the live source and any
+pending restart-required differences.
+
+### 4. Start safely
+
+Choose one runtime shape:
+
+```bash
+# Standalone daemon, no network listener
+hive start -p coder
+
+# Or REST plus an embedded daemon, loopback only by default
+hive serve --with-daemon
+```
+
+`hive serve` defaults to `127.0.0.1`. A non-loopback bind refuses to start
+without `server.api_key` or `HIVE_API_KEY`; internet-facing deployments still
+need a TLS/auth reverse proxy. Do not run both commands for the same hive.
 
 ## Watch Live
 
@@ -66,19 +137,26 @@ hive kill gambler
 hive doctor
 ```
 
-## Run the Detective Demo
+## Simulations and demos
 
-Multi-model murder mystery with 3 agents investigating a case:
+These are illustrative simulation paths, not the production setup above. They
+remain available unchanged:
 
 ```bash
+hive demo survival
 hive demo detective
+hive start -p coder,gambler,philosopher
 ```
+
+`survival` runs three personalities in a simulated economy. `detective` runs a
+multi-model murder mystery. The final command starts your own persistent
+simulation from named YAML profiles.
 
 ## CLI Reference
 
 | Command | Description |
 |---------|-------------|
-| `hive init` | Initialize `.hive/` directory |
+| `hive init` | Initialize `.hive/` (guided wizard on TTY; `--yes` / `--secure` / `--profiles`) |
 | `hive new <name>` | Scaffold a project from a template |
 | `hive start -p <profiles>` | Start daemon with named profiles |
 | `hive stop` / `hive restart` | Stop or restart the daemon from another terminal |
@@ -102,72 +180,26 @@ hive demo detective
 
 ## Configuration
 
-All config lives in `.hive/config.yaml`:
+Persisted config lives in `.hive/config.yaml`; `.env` and environment variables
+form the effective overlay. The package-shipped secure template is the canonical
+production starting point and deliberately does not flip global defaults.
 
-```yaml
-daemon:
-  heartbeat: 10        # seconds between cycles
-  budget_usd: 0.0      # daemon-wide USD spend kill-switch; 0 = unlimited (off)
-  budget_tokens: 0     # daemon-wide token kill-switch; 0 = unlimited (off)
-  guards_fail_closed: true  # safety guards block phases on internal errors
+Set individual values with `hive config <key> <value>`. A write reports whether
+the key is hot-reloadable or restart-required. If no daemon is running, every
+persisted value applies on the next start. If a daemon is running, security,
+budget, profile, server, tool, plugin, model, memory, economy, suffering, seed,
+and log-path changes require `hive restart`; documented hot fields apply on the
+next heartbeat. Exit code `2` means a write succeeded but the running daemon
+still needs restart.
 
-model:
-  default_model: claude-haiku-4-5
-  temperature: 0.0
+Common environment overrides include `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`,
+`HIVE_PROFILES_DIR`, `HIVE_LOGS_DIR`, `HIVE_EVENT_LOG_FSYNC`, `HIVE_SEED`,
+`HIVE_API_KEY`, `HIVE_BUDGET_USD`, `HIVE_BUDGET_TOKENS`, and the
+`HIVE_OTEL_*` observability variables (see
+[Daemon Mode -- Observability](../guide/daemon-mode.md#observability-opentelemetry)).
 
-economy:
-  enabled: true
-  starting_balance: 100.0
-
-suffering:
-  threshold_crisis: 0.90
-  max_stressors: 5
-
-approval:                 # human-in-the-loop tool gating (off by default)
-  enabled: false
-  require_for: []         # tool names always gated
-  auto_approve: []        # tool names never gated (overrides a tool's own flag)
-  timeout_cycles: 0       # auto-deny after N heartbeats (0 = never)
-
-guardrails:               # content checks on model input/output (off by default)
-  enabled: false
-  pii: true               # redact PII in output
-  prompt_injection: true  # block injection phrasing in input
-  pii_action: redact      # flag | redact | block
-  injection_action: block # flag | redact | block
-
-tools:                    # sandbox knobs for the file/shell toolkits
-  shell_pass_env: false   # pass API keys & other secrets to agent shell commands
-  shell_allow_dev_commands: false # opt in to python/git/curl etc. (can escape the workspace jail)
-  file_max_read_bytes: 10000000   # refuse file reads larger than this
-  file_max_write_bytes: 10000000  # refuse file writes larger than this
-  sub_agent_toolkits: null  # allowlist for spawned sub-agents; null = secure default
-                            # (file, memory, notepad, web, knowledge, links, clipboard,
-                            # comms, a2a, task, alarm, sub_agents -- no shell, git,
-                            # delegation, schedule, orchestrator, plugins, or world)
-
-plugins:                  # plugin toolkits from .hive/plugins/ (off by default)
-  enabled: false          # set true to hot-load .py Toolkit plugins (full process privileges)
-  allowlist: []           # filenames/stems to load; empty = all
-
-retention:                # periodic DB cleanup (off by default)
-  enabled: false
-  days: 30                # delete terminal rows older than this
-  interval_cycles: 100    # run every N heartbeats
-  max_runs: 50            # keep at most this many run-log dirs; 0 = unlimited
-
-server:                   # REST API hardening (all off by default)
-  api_key: ""             # require X-Hive-Key on data routes (or HIVE_API_KEY)
-  cors_origins: []        # allowed CORS origins; empty = none
-  session_ttl_hours: 0    # expire idle sessions after N hours; 0 = never
-
-event_log_fsync: false  # fsync every event-log append (crash-durable, slower)
-seed: null              # int for a reproducible world RNG; null = system entropy
-```
-
-Override with environment variables: `HIVE_HEARTBEAT`, `HIVE_DEFAULT_MODEL`, `HIVE_STARTING_BALANCE`, `HIVE_EVENT_LOG_FSYNC`, `HIVE_SEED`, `HIVE_BUDGET_USD`, `HIVE_BUDGET_TOKENS`.
-
-Manage config from the CLI without editing the file: `hive config` (show), `hive config daemon.heartbeat 30` (set), `hive config --validate` (check).
+See the [Hardening Guide](../hardening-guide.md) and
+[Daemon Mode -- Config hot-reload vs restart](../guide/daemon-mode.md#config-hot-reload-vs-restart).
 
 ### Reproducible runs
 

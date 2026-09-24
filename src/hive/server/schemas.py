@@ -16,6 +16,22 @@ class SpawnResponse(BaseModel):
     agent_id: str
 
 
+class CloneRequest(BaseModel):
+    """Body for ``POST /agents/{id}/clone``."""
+
+    name: str
+    with_memory: bool = False
+    with_goals: bool = False
+    with_identity: bool = False
+
+
+class CloneResponse(BaseModel):
+    agent_id: str
+    name: str
+    source_id: str
+    copied: list[str] = Field(default_factory=list)
+
+
 class AgentSummary(BaseModel):
     agent_id: str
     name: str
@@ -30,8 +46,10 @@ class NudgeRequest(BaseModel):
 
 
 class TaskRequest(BaseModel):
-    instruction: str
-    max_steps: int = 25
+    instruction: str = Field(min_length=1)
+    # Bound max_steps so a bad client cannot force an unbounded ReAct loop.
+    # Default stays 25 (same as Agent/Task); ge=1 rejects zero/negative footguns.
+    max_steps: int = Field(default=25, ge=1, le=500)
     # Optional session binding (multi-tenant). When omitted, an anonymous session
     # scoped to the caller's user is created.
     session_id: str | None = None

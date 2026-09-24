@@ -23,13 +23,26 @@ logger = logging.getLogger(__name__)
 
 
 class LogWriter:
-    """Writes structured log records to run-scoped JSONL files."""
+    """Writes structured log records to run-scoped JSONL files.
 
-    def __init__(self, logs_dir: Path):
+    When ``max_file_bytes`` > 0, each JSONL stream rotates to ``<name>.1``,
+    ``<name>.2``, ... (keeping ``max_file_generations`` generations) once it
+    reaches the size cap, bounding per-run log growth on disk.
+    """
+
+    def __init__(
+        self,
+        logs_dir: Path,
+        *,
+        max_file_bytes: int = 0,
+        max_file_generations: int = 3,
+    ):
         self._logs_dir = logs_dir / "runs"
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         self._run_id: str = ""
         self._run_dir: Path = Path()
+        self._max_file_bytes = max(0, max_file_bytes)
+        self._max_file_generations = max(1, max_file_generations)
 
     def start_run(
         self,
@@ -132,8 +145,31 @@ class LogWriter:
 
     def _append(self, path: Path, line: str) -> None:
         with _lock:
+            self._rotate_if_oversize(path)
             with open(path, "a") as f:
                 f.write(line + "\n")
+
+    def _rotate_if_oversize(self, path: Path) -> None:
+        """Shift an oversize JSONL stream to ``<name>.1``, cascading older generations.
+
+        A single record larger than the cap still lands whole; rotation
+        triggers on the next append. Rotation failures never block logging.
+        """
+        if self._max_file_bytes <= 0:
+            return
+        try:
+            if not path.exists() or path.stat().st_size < self._max_file_bytes:
+                return
+            oldest = path.with_name(f"{path.name}.{self._max_file_generations}")
+            oldest.unlink(missing_ok=True)
+            for n in range(self._max_file_generations - 1, 0, -1):
+                gen = path.with_name(f"{path.name}.{n}")
+                if gen.exists():
+                    gen.rename(path.with_name(f"{path.name}.{n + 1}"))
+            path.rename(path.with_name(f"{path.name}.1"))
+            logger.info("Rotated oversize run log: %s", path.name)
+        except OSError as e:
+            logger.warning("Log rotation failed for %s: %s", path, e)
 
     def _write_json(self, path: Path, content: str) -> None:
         with _lock:

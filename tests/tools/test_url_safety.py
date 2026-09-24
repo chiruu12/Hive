@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from hive.tools.url_safety import fetch_url_safe, request_url_safe_sync
+from hive.tools.url_safety import SafeFetchResult, fetch_url_safe, request_url_safe_sync
 
 
 class _FakeSyncStreamResp:
@@ -173,3 +173,9 @@ def test_request_url_safe_sync_ipv6_pinned_url(
     assert args[1].startswith("https://[2606:2800:220:1:248:1893:25c8:1946]/")
     assert kwargs["headers"]["Host"] == "example.com"
     assert kwargs["extensions"]["sni_hostname"] == b"example.com"
+
+
+def test_safe_fetch_result_blocked_property() -> None:
+    assert SafeFetchResult(ok=False, error="Blocked: private").blocked is True
+    assert SafeFetchResult(ok=False, error="Request failed: timeout").blocked is False
+    assert SafeFetchResult(ok=True, text="ok").blocked is False

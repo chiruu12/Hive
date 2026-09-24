@@ -92,6 +92,8 @@ class SufferingState(BaseModel):
     active: list[Stressor] = []
     history: list[Stressor] = []
     last_escalated: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    crisis_active: bool = False
+    crisis_cycles: int = Field(default=0, ge=0)
 
     @property
     def cumulative_load(self) -> float:
@@ -99,7 +101,32 @@ class SufferingState(BaseModel):
 
     @property
     def in_crisis(self) -> bool:
-        return self.cumulative_load >= get_config().suffering.threshold_crisis
+        cfg = get_config().suffering
+        load = self.cumulative_load
+        if self.crisis_active:
+            return load >= cfg.threshold_dominant
+        return load >= cfg.threshold_crisis
+
+    def advance_crisis_cycle(self) -> bool:
+        """Advance hysteresis latch and force-reset policy once per agent cycle.
+
+        Enter crisis when load >= ``threshold_crisis``; remain latched until load
+        drops below ``threshold_dominant``. Returns whether force-reset ran.
+        """
+        cfg = get_config().suffering
+        was_active = self.crisis_active
+        crisis_now = self.in_crisis
+        self.crisis_active = crisis_now
+        if not crisis_now:
+            self.crisis_cycles = 0
+            return False
+
+        self.crisis_cycles = self.crisis_cycles + 1 if was_active else 1
+        if self.crisis_cycles < cfg.crisis_reset_after:
+            return False
+
+        self.force_reset(f"{cfg.crisis_reset_after}+ consecutive crisis cycles")
+        return True
 
     def add_stressor(
         self,
@@ -168,6 +195,8 @@ class SufferingState(BaseModel):
             s.resolution_note = f"force_reset: {reason}"
         self.history.extend(self.active)
         self.active = []
+        self.crisis_active = False
+        self.crisis_cycles = 0
         self._trim_history()
 
     def _trim_history(self) -> None:
@@ -186,7 +215,7 @@ class SufferingState(BaseModel):
             lines.append(f"  [{bar}] {s.type}: {s.description}")
             if s.observable_condition:
                 lines.append(f"    → resolve by: {s.observable_condition}")
-        if self.cumulative_load >= cfg.threshold_crisis:
+        if self.in_crisis:
             lines.append("⚠ CRISIS: Focus on self-examination and resolution.")
         elif self.cumulative_load >= cfg.threshold_dominant:
             lines.append("Your suffering demands attention. Focus inward.")

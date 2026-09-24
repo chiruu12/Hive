@@ -41,14 +41,33 @@ class AgentCycleRunner:
                 return cycle_result
             except TimeoutError:
                 preserve = get_config().daemon.preserve_active_goals_on_timeout
-                logger.warning(
-                    "Cycle %d: agent %s timed out after %ds, %s",
-                    self._d._cycle_count,
-                    agent.agent_id,
-                    cycle_timeout,
-                    "parking goal" if preserve else "abandoning goal",
-                )
                 try:
+                    current = await self._d._store.get_agent(agent.agent_id)
+                    pending = await self._d._store.get_pending_approvals(agent.agent_id)
+                    if current is not None and (
+                        current.status == AgentStatus.WAITING or bool(pending)
+                    ):
+                        # Timeout after HITL park (e.g. during cleanup) must not
+                        # IDLE + abandon -- keep WAITING so approvals stay live.
+                        if current.status != AgentStatus.WAITING:
+                            await self._d._store.update_agent_status(
+                                agent.agent_id, AgentStatus.WAITING
+                            )
+                        logger.warning(
+                            "Cycle %d: agent %s timed out after %ds while HITL-parked; "
+                            "preserving WAITING",
+                            self._d._cycle_count,
+                            agent.agent_id,
+                            cycle_timeout,
+                        )
+                        return None
+                    logger.warning(
+                        "Cycle %d: agent %s timed out after %ds, %s",
+                        self._d._cycle_count,
+                        agent.agent_id,
+                        cycle_timeout,
+                        "parking goal" if preserve else "abandoning goal",
+                    )
                     active_goal = await self._d._store.get_active_goal(agent.agent_id)
                     if active_goal and not preserve:
                         await self._d._store.abandon_goal(active_goal["goal_id"])
@@ -61,6 +80,21 @@ class AgentCycleRunner:
                         exc_info=True,
                     )
                 return None
+            except asyncio.CancelledError:
+                # stop() cancels in-flight cycles; clear WORKING so agents are not
+                # stuck after shutdown. Leave WAITING (HITL) alone.
+                try:
+                    current = await self._d._store.get_agent(agent.agent_id)
+                    if current is not None and current.status == AgentStatus.WORKING:
+                        await self._d._store.update_agent_status(agent.agent_id, AgentStatus.IDLE)
+                except Exception:
+                    logger.error(
+                        "Cycle %d: could not reset agent %s after cancel",
+                        self._d._cycle_count,
+                        agent.agent_id,
+                        exc_info=True,
+                    )
+                raise
             except Exception as e:
                 logger.error(
                     "Cycle %d failed for agent %s: %s",
@@ -136,8 +170,12 @@ class AgentCycleRunner:
         cost_usd: float,
         tokens: int,
     ) -> None:
-        await self._d._budget.commit(reservation, cost_usd, tokens)
-        self._d.persist_budget()
+        await self._d._budget.commit(
+            reservation,
+            cost_usd,
+            tokens,
+            persist_to=self._d.budget_persist_path(),
+        )
 
     def _reserve_estimates(self, phase: CyclePhase) -> tuple[float, int]:
         cfg = get_config().daemon

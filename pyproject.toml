@@ -1,6 +1,6 @@
 [project]
 name = "hive-agent"
-version = "0.6.1"
+version = "0.6.4"
 description = "Local-first agent OS. Spawn persistent AI agents that collaborate, write code, and use tools autonomously."
 authors = [{ name = "chiruu12" }]
 license = { text = "MIT" }
@@ -61,6 +61,13 @@ api = [
     "uvicorn[standard]>=0.30,<1",
     "sse-starlette>=2.1",
 ]
+# OpenTelemetry export of daemon lifecycle spans/metrics (OTLP). Not in core:
+# the SDK is only imported when observability.otel_enabled is set; without it
+# the daemon logs once and runs with export disabled.
+otel = [
+    "opentelemetry-sdk>=1.26,<2",
+    "opentelemetry-exporter-otlp>=1.26,<2",
+]
 # Provider/CLI extras. These SDKs ship in core `dependencies` today (so existing
 # installs are unchanged) -- the extras are unversioned aliases that name the
 # grouping without duplicating (and risking drift from) the version pins in
@@ -70,6 +77,11 @@ anthropic = ["anthropic"]
 openai = ["openai"]
 mcp = ["mcp"]
 cli = ["typer"]
+# LiteLLM / OpenAI function-calling interop (hive.compat). Tool schema
+# conversion works without this; the extra only backs LiteLLMProvider.
+compat = [
+    "litellm>=1.50,<2",
+]
 
 [project.scripts]
 hive = "hive.cli.main:app"
@@ -121,6 +133,8 @@ module = [
     "sounddevice.*",
     "scipy.*",
     "pynput.*",
+    "opentelemetry.*",
+    "litellm.*",
 ]
 ignore_missing_imports = true
 
@@ -129,6 +143,7 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "adversarial: stability and abuse tests (required CI merge gate)",
+    "property: Hypothesis property-based tests (excludable from fast CI runs)",
 ]
 
 # Single source of truth for dev tooling (uv installs this group by default with
@@ -139,6 +154,7 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
+    "hypothesis>=6.100",
     "ruff>=0.5",
     "mypy>=1.10",
     "types-pyyaml>=6.0",

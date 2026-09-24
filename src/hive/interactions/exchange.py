@@ -1,4 +1,19 @@
-"""Exchange runner — lightweight interaction orchestrator using Participants."""
+"""Exchange runner — lightweight interaction orchestrator using Participants.
+
+Two interaction APIs exist in Hive:
+
+1. **ExchangeRunner** (this module) — Participant protocol, ``ExchangeConfig``.
+   Preferred for SDK / demo use. Patterns: ``round_table``, ``pairs``,
+   ``freeform``.
+2. **ScenarioRunner** + ``InteractionPattern`` subclasses under
+   ``hive.interactions.patterns`` — AgentSlot / scenario evaluation path
+   (transcripts, scoring). Same pattern names, richer bookkeeping.
+
+``freeform`` is **not** an alias of ``round_table``. Both APIs share
+:func:`~hive.interactions.patterns.freeform.parse_freeform_address` so agents
+can whisper (private ``visible_to``) or broadcast. Prefer ScenarioRunner when
+you need eval scoring; prefer ExchangeRunner for simple multi-agent chats.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +26,7 @@ from hive.interactions.base import (
     InteractionMessage,
     Participant,
 )
+from hive.interactions.patterns.freeform import freeform_choice_prompt, parse_freeform_address
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +64,12 @@ class ExchangeRunner:
             return await self._round_pairs(participants, round_num, history)
         if pattern == "freeform":
             return await self._round_freeform(participants, round_num, history)
-        return await self._round_table(participants, round_num, history)
+        if pattern == "round_table":
+            return await self._round_table(participants, round_num, history)
+        raise ValueError(
+            f"Unknown interaction pattern: {pattern!r} "
+            "(expected 'round_table', 'pairs', or 'freeform')"
+        )
 
     async def _round_table(
         self,
@@ -143,10 +164,17 @@ class ExchangeRunner:
         round_num: int,
         history: list[InteractionMessage],
     ) -> list[InteractionMessage]:
-        """Each participant speaks when ready, can address anyone."""
+        """Each participant chooses a recipient (whisper) or broadcasts.
+
+        Distinct from ``round_table``: the turn context includes an address
+        prompt, JSON replies set ``recipient_id`` / private ``visible_to``,
+        unknown JSON recipients are dropped (fail closed), and plain text falls
+        back to broadcast -- same contract as
+        :class:`~hive.interactions.patterns.freeform.FreeformPattern`.
+        """
         messages: list[InteractionMessage] = []
         all_ids = tuple(p.participant_id for p in participants)
-        context = self._config.topic or self._config.context
+        base_context = self._config.topic or self._config.context
 
         for participant in participants:
             visible = [
@@ -155,15 +183,34 @@ class ExchangeRunner:
                 if not m.visible_to or participant.participant_id in m.visible_to
             ]
 
-            content = await participant.respond(visible, context=context)
+            others = [
+                f"{p.name} ({p.participant_id})"
+                for p in participants
+                if p.participant_id != participant.participant_id
+            ]
+            context = (base_context or "") + freeform_choice_prompt(others)
+
+            raw = await participant.respond(visible, context=context)
+            recipient, content = parse_freeform_address(
+                raw, all_ids, participant.participant_id, name_labels=others
+            )
+            if recipient is None:
+                # Fail closed: unknown whisper target is dropped, not broadcast.
+                continue
+
+            if recipient == "all":
+                vis = all_ids
+            else:
+                vis = (participant.participant_id, recipient)
+
             messages.append(
                 InteractionMessage(
                     round=round_num,
                     sender_id=participant.participant_id,
                     sender_name=participant.name,
                     content=content,
-                    recipient_id="all",
-                    visible_to=all_ids,
+                    recipient_id=recipient,
+                    visible_to=vis,
                 )
             )
 

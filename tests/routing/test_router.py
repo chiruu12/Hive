@@ -106,6 +106,17 @@ class TestIntentRouter:
         assert result.confidence == 0.5
 
     @pytest.mark.asyncio
+    async def test_text_fallback_rejects_substring_false_positive(self) -> None:
+        """'note' must not match inside 'denote' (word-boundary, not substring)."""
+        provider = _mock_text_provider("please denote the variable clearly")
+        router = IntentRouter(model=provider, intents=INTENTS, fallback="query")
+
+        result = await router.classify("please denote the variable")
+
+        assert result.intent == "query"
+        assert result.confidence == 0.0
+
+    @pytest.mark.asyncio
     async def test_text_fallback_garbage(self) -> None:
         provider = _mock_text_provider("I don't understand")
         router = IntentRouter(model=provider, intents=INTENTS, fallback="query")

@@ -81,6 +81,15 @@ class TestReliabilityEval:
         )
         assert not res.passed
 
+    def test_invalid_mode_rejected(self) -> None:
+        with pytest.raises(ValueError, match="mode must be"):
+            ReliabilityEval(mode="any")
+
+    @pytest.mark.asyncio
+    async def test_no_expected_tools_skips(self) -> None:
+        res = await ReliabilityEval().evaluate(_run("4"), EvalCase("q"))
+        assert res.passed and res.skipped
+
 
 class TestPerformanceEval:
     @pytest.mark.asyncio
@@ -136,6 +145,15 @@ class TestAccuracyEval:
         res = await AccuracyEval(judge=judge).evaluate(run, case)
         assert res.score == pytest.approx(0.8)
 
+    @pytest.mark.asyncio
+    async def test_unparseable_judge_reply_scores_zero(self) -> None:
+        judge = ScriptedProvider([Message.assistant("I refuse to grade this.")])
+        res = await AccuracyEval(judge=judge).evaluate(
+            _run("whatever"), EvalCase("q", expected_answer="4")
+        )
+        assert not res.passed and res.score == 0.0
+        assert "unparseable" in res.detail
+
 
 class TestReportMetrics:
     def test_skipped_cases_excluded_from_rates(self) -> None:
@@ -173,6 +191,54 @@ class TestReportMetrics:
         # The caller's original observer is restored, not dropped.
         assert agent._on_tool is not None
         assert agent._on_tool(("x"), {}, True) is None and seen == ["x"]
+
+
+class TestRunnerConcurrency:
+    @pytest.mark.asyncio
+    async def test_concurrent_runs_serialize_on_shared_runner(self) -> None:
+        """Two gather()'d runs on one runner must not interleave tool observers."""
+        import asyncio
+
+        gate = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedProvider:
+            def __init__(self) -> None:
+                self._n = 0
+
+            async def generate_with_metadata(
+                self, messages: list[Message], tools: Any = None, **kw: Any
+            ) -> GenerateResult:
+                self._n += 1
+                if self._n == 1:
+                    gate.set()
+                    await release.wait()
+                return GenerateResult(
+                    message=Message.assistant(f"done-{self._n}"),
+                    model="mock",
+                    input_tokens=1,
+                    output_tokens=1,
+                    cost_usd=0.0,
+                )
+
+        agent = Agent(name="solver", model=GatedProvider())  # type: ignore[arg-type]
+        runner = AgentEvalRunner(agent)
+
+        async def _first() -> EvalRun:
+            return await runner.run(EvalCase("a"))
+
+        async def _second() -> EvalRun:
+            await gate.wait()
+            # Without the lock, this would race the first run's observer.
+            t = asyncio.create_task(runner.run(EvalCase("b")))
+            await asyncio.sleep(0.05)
+            release.set()
+            return await t
+
+        a, b = await asyncio.gather(_first(), _second())
+        assert a.output == "done-1"
+        assert b.output == "done-2"
+        assert a.instruction == "a" and b.instruction == "b"
 
 
 class TestSuiteIntegration:

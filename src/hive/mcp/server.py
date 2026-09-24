@@ -1,16 +1,22 @@
 """MCP server — expose Hive as tools for Claude Code and other MCP clients."""
 
+from __future__ import annotations
+
 import asyncio
 import json
 import logging
 import sys
+from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from hive.agents.profile import AgentProfile, resolve_profiles_dir
 from hive.agents.state import AgentState, AgentStatus
 from hive.memory.store import HiveStore
+
+if TYPE_CHECKING:
+    from hive.daemon.loop import HiveDaemon
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +28,7 @@ class HiveMCPServer:
         self._hive_dir = hive_dir or Path.cwd() / ".hive"
         self._store = HiveStore(self._hive_dir / "hive.db")
         self._daemon_task: asyncio.Task[None] | None = None
+        self._daemon: HiveDaemon | None = None
 
     def _tools(self) -> list[dict[str, Any]]:
         return [
@@ -153,14 +160,36 @@ class HiveMCPServer:
         return f"Unknown tool: {name}"
 
     async def _init(self) -> str:
-        from hive.daemon.setup import initialize_hive
+        from hive.daemon.setup import initialize_hive_async
 
         if self._hive_dir.exists():
             return "Hive already initialized."
-        initialize_hive(self._hive_dir.parent)
+        await initialize_hive_async(self._hive_dir.parent)
         return "Hive initialized. Use hive_start to bring agents alive."
 
-    async def _start(self, profiles_str: str, heartbeat: int) -> str:
+    @staticmethod
+    def _parse_heartbeat(heartbeat: Any) -> int | str:
+        """Validate heartbeat as a positive int; return error string on failure."""
+        if isinstance(heartbeat, bool):
+            return "Error: heartbeat must be an integer"
+        if isinstance(heartbeat, int):
+            parsed = heartbeat
+        else:
+            # Allow int-like strings while rejecting other non-integer values.
+            try:
+                parsed = int(heartbeat)
+            except (TypeError, ValueError):
+                return "Error: heartbeat must be an integer"
+        if parsed < 1:
+            return "Error: heartbeat must be >= 1"
+        return parsed
+
+    async def _start(self, profiles_str: str, heartbeat: Any = 15) -> str:
+        parsed = self._parse_heartbeat(heartbeat)
+        if isinstance(parsed, str):
+            return parsed
+        heartbeat_s = parsed
+
         if self._daemon_task and not self._daemon_task.done():
             return "Daemon is already running."
 
@@ -174,48 +203,81 @@ class HiveMCPServer:
             return str(e)
 
         if not self._hive_dir.exists():
-            from hive.daemon.setup import initialize_hive
+            from hive.daemon.setup import initialize_hive_async
 
-            initialize_hive(self._hive_dir.parent)
+            await initialize_hive_async(self._hive_dir.parent)
 
         await self._store.initialize()
         profiles_dir = resolve_profiles_dir(self._hive_dir)
-        profile_names = [p.strip() for p in profiles_str.split(",")]
-        spawned = []
+        profile_names = [p.strip() for p in str(profiles_str).split(",") if p.strip()]
+        spawned: list[str] = []
 
-        for name in profile_names:
-            try:
-                profile = AgentProfile.from_preset(name, profiles_dir)
-                agent_id = f"{profile.name}-{uuid4().hex[:8]}"
-                state = AgentState(
-                    agent_id=agent_id,
-                    name=profile.name,
-                    role=profile.role,
-                    model=profile.model,
-                    status=AgentStatus.IDLE,
-                    workspace=str(self._hive_dir / "workspaces" / agent_id),
-                )
-                await self._store.save_agent(state)
-                spawned.append(f"{name} ({agent_id[:16]})")
-            except FileNotFoundError:
-                spawned.append(f"{name} (profile not found)")
+        # Align with CLI `hive start`: resume living agents instead of always
+        # spawning fresh duplicates for the requested profiles.
+        existing = await self._store.list_agents()
+        resumable = [a for a in existing if a.status != AgentStatus.DEAD]
+        if resumable:
+            spawned = [f"{a.name} ({a.agent_id[:16]}) [resumed]" for a in resumable]
+        else:
+            for name in profile_names:
+                try:
+                    profile = AgentProfile.from_preset(name, profiles_dir)
+                    agent_id = f"{profile.name}-{uuid4().hex[:8]}"
+                    state = AgentState(
+                        agent_id=agent_id,
+                        name=profile.name,
+                        role=profile.role,
+                        model=profile.model,
+                        status=AgentStatus.IDLE,
+                        workspace=str(self._hive_dir / "workspaces" / agent_id),
+                    )
+                    await self._store.save_agent(state)
+                    spawned.append(f"{name} ({agent_id[:16]})")
+                except FileNotFoundError:
+                    spawned.append(f"{name} (profile not found)")
 
         daemon = HiveDaemon(
             self._hive_dir,
-            heartbeat=heartbeat,
+            heartbeat=heartbeat_s,
             logs_dir=resolve_logs_dir(self._hive_dir),
-            profiles=profile_names,
+            profiles=profile_names or None,
         )
+        self._daemon = daemon
         self._daemon_task = asyncio.create_task(daemon.start())
 
-        return f"Hive started. Heartbeat: {heartbeat}s. Agents: {', '.join(spawned)}"
+        # Yield so an immediately-failing start() is observed before success.
+        await asyncio.sleep(0)
+        task = self._daemon_task
+        if task is not None and task.done():
+            self._daemon = None
+            self._daemon_task = None
+            if task.cancelled():
+                return "Error: daemon exited immediately"
+            exc = task.exception()
+            if exc is not None:
+                return f"Error: daemon failed to start: {exc}"
+            return "Error: daemon exited immediately"
+
+        return f"Hive started. Heartbeat: {heartbeat_s}s. Agents: {', '.join(spawned)}"
 
     async def _stop(self) -> str:
-        if self._daemon_task and not self._daemon_task.done():
-            self._daemon_task.cancel()
+        task = self._daemon_task
+        daemon = self._daemon
+        if task is None or task.done():
             self._daemon_task = None
-            return "Daemon stopped."
-        return "No daemon running."
+            self._daemon = None
+            return "No daemon running."
+
+        # Match API lifespan: signal graceful stop, then cancel+await so
+        # start()'s finally (shutdown checkpoints, alarm teardown) completes.
+        if daemon is not None:
+            daemon.stop()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        self._daemon_task = None
+        self._daemon = None
+        return "Daemon stopped."
 
     async def _status(self) -> str:
         try:
@@ -255,29 +317,33 @@ class HiveMCPServer:
         await self._store.save_agent(state)
         return f"Spawned {profile.name} ({agent_id})"
 
-    async def _kill(self, agent_ref: str) -> str:
+    async def _resolve_agent(self, agent_ref: str) -> AgentState | str:
+        """Resolve by exact ``agent_id`` or exact ``name``; fail closed if none/ambiguous.
+
+        Prefix matching is intentionally unsupported -- short prefixes can hit
+        the wrong agent when several IDs share a common stem.
+        """
+        from hive.agents.resolve import resolve_agent
+        from hive.errors import AgentNotFoundError, AmbiguousAgentError
+
         await self._store.initialize()
         agents = await self._store.list_agents()
-        target = None
-        for a in agents:
-            if a.agent_id == agent_ref or a.name == agent_ref or a.agent_id.startswith(agent_ref):
-                target = a
-                break
-        if not target:
-            return f"Agent not found: {agent_ref}"
+        try:
+            return resolve_agent(agents, agent_ref)
+        except (AgentNotFoundError, AmbiguousAgentError) as e:
+            return str(e)
+
+    async def _kill(self, agent_ref: str) -> str:
+        target = await self._resolve_agent(agent_ref)
+        if isinstance(target, str):
+            return target
         await self._store.update_agent_status(target.agent_id, AgentStatus.DEAD)
         return f"Killed {target.name} ({target.agent_id})"
 
     async def _nudge(self, agent_ref: str, message: str) -> str:
-        await self._store.initialize()
-        agents = await self._store.list_agents()
-        target = None
-        for a in agents:
-            if a.agent_id == agent_ref or a.name == agent_ref or a.agent_id.startswith(agent_ref):
-                target = a
-                break
-        if not target:
-            return f"Agent not found: {agent_ref}"
+        target = await self._resolve_agent(agent_ref)
+        if isinstance(target, str):
+            return target
         nudge_id = f"nudge-{uuid4().hex[:8]}"
         await self._store.save_nudge(nudge_id, target.agent_id, message)
         from hive.daemon.wakeup import touch_nudge_wake_file
@@ -288,17 +354,11 @@ class HiveMCPServer:
     async def _logs(self, agent_ref: str, limit: int) -> str:
         from hive.memory.events import EventLog
 
-        event_log = EventLog(self._hive_dir)
-        await self._store.initialize()
-        agents = await self._store.list_agents()
-        target = None
-        for a in agents:
-            if a.agent_id == agent_ref or a.name == agent_ref or a.agent_id.startswith(agent_ref):
-                target = a
-                break
-        if not target:
-            return f"Agent not found: {agent_ref}"
+        target = await self._resolve_agent(agent_ref)
+        if isinstance(target, str):
+            return target
 
+        event_log = EventLog(self._hive_dir)
         sessions = await event_log.list_sessions(target.agent_id)
         if not sessions:
             return f"No events for {target.name}"
@@ -349,11 +409,21 @@ class HiveMCPServer:
             try:
                 msg = json.loads(line.decode())
             except json.JSONDecodeError:
+                await self._send(writer, self._parse_error_response())
                 continue
 
             response = await self._handle_message(msg)
             if response:
                 await self._send(writer, response)
+
+    @staticmethod
+    def _parse_error_response() -> dict[str, Any]:
+        """JSON-RPC parse-error payload (id must be null)."""
+        return {
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": -32700, "message": "Parse error"},
+        }
 
     async def _handle_message(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         method = msg.get("method", "")
@@ -378,24 +448,51 @@ class HiveMCPServer:
             }
 
         if method == "tools/call":
-            params = msg.get("params", {})
+            params = msg.get("params") or {}
             tool_name = params.get("name", "")
+            # MCP clients sometimes send ``arguments: null``; treat as {}.
             tool_args = params.get("arguments", {})
+            if tool_args is None:
+                tool_args = {}
+            if not isinstance(tool_args, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params: arguments must be an object",
+                    },
+                }
 
+            is_error = False
             try:
                 result = await self.handle_tool(tool_name, tool_args)
             except Exception as e:
                 result = f"Error: {e}"
+                is_error = True
+            else:
+                is_error = result.startswith(("Error:", "Unknown tool:"))
 
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "content": [{"type": "text", "text": result}],
+                    "isError": is_error,
                 },
             }
 
-        return None
+        # Notifications (no id) get no response; requests get Method not found.
+        if req_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {
+                "code": -32601,
+                "message": f"Method not found: {method}",
+            },
+        }
 
     async def _send(self, writer: asyncio.StreamWriter, msg: dict[str, Any]) -> None:
         data = json.dumps(msg) + "\n"

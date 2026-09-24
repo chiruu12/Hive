@@ -59,6 +59,39 @@ class TestLinkToolkit:
         assert "Saved link" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "blocked_error",
+        [
+            "Blocked: '127.0.0.1' resolves to a non-public address (127.0.0.1).",
+            "Blocked: '100.64.0.1' resolves to a non-public address (100.64.0.1).",
+            "Blocked: '169.254.169.254' resolves to a non-public address (169.254.169.254).",
+            "Blocked: too many redirects.",
+        ],
+    )
+    async def test_save_link_blocked_does_not_persist(
+        self,
+        toolkit: LinkToolkit,
+        memory: SemanticMemory,
+        blocked_error: str,
+    ) -> None:
+        """SSRF/CGNAT/private blocks must fail closed -- no semantic metadata."""
+        with patch(
+            "hive.tools.links.toolkit.fetch_url_safe",
+            new_callable=AsyncMock,
+            return_value=SafeFetchResult(ok=False, error=blocked_error),
+        ):
+            result = await toolkit.save_link(
+                "https://evil.example/x",
+                tags="should-not-save",
+                notes="nope",
+            )
+
+        assert result == blocked_error
+        assert "Saved link" not in result
+        assert memory.recent(10) == []
+        assert await toolkit.list_links() == "No saved links yet."
+
+    @pytest.mark.asyncio
     async def test_search_links(self, toolkit: LinkToolkit, memory: SemanticMemory) -> None:
         meta = {
             "type": "link",

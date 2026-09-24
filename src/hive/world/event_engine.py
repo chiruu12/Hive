@@ -57,8 +57,13 @@ class EventEngine:
     def _persist_outcome(self, outcome: EventOutcome) -> None:
         if not self._history_path:
             return
-        with open(self._history_path, "a") as f:
-            f.write(outcome.model_dump_json() + "\n")
+        try:
+            with open(self._history_path, "a") as f:
+                f.write(outcome.model_dump_json() + "\n")
+        except OSError as e:
+            # Keep the in-memory outcome; do not crash the daemon cycle on disk
+            # errors. Reload will simply miss this entry until the next success.
+            logger.warning("Failed to persist event outcome: %s", e)
 
     def roll_events(self, agent_id: str, cycle: int) -> list[LifeEvent]:
         """Check for follow-ups + random event roll for this agent."""

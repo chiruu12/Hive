@@ -1,14 +1,21 @@
 """Agent-to-Agent interaction protocol — structured typed messaging."""
 
+from __future__ import annotations
+
 import json
 import logging
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from hive.errors import AgentNotFoundError
+
+if TYPE_CHECKING:
+    from hive.memory.protocol import StoreProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -51,22 +58,50 @@ class A2AMessage(BaseModel):
 class A2AStore:
     """JSONL file-based message storage per agent."""
 
-    def __init__(self, hive_dir: Path):
+    def __init__(self, hive_dir: Path, store: StoreProtocol | None = None):
         self._a2a_dir = hive_dir / "a2a"
         self._a2a_dir.mkdir(parents=True, exist_ok=True)
+        self._store = store
+
+    @staticmethod
+    def _validate_agent_id(agent_id: str) -> None:
+        """Reject empty or path-traversal agent IDs (mirrors CommsToolkit)."""
+        if not agent_id or not agent_id.strip():
+            raise ValueError("Invalid agent id: empty")
+        if "/" in agent_id or "\\" in agent_id or ".." in agent_id:
+            raise ValueError(f"Invalid agent id: {agent_id!r}")
+        if "\x00" in agent_id:
+            raise ValueError(f"Invalid agent id: {agent_id!r}")
+
+    def _agent_dir(self, agent_id: str) -> Path:
+        """Return jailed per-agent directory; raises ValueError on traversal."""
+        self._validate_agent_id(agent_id)
+        d = self._a2a_dir / agent_id
+        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d.resolve().relative_to(self._a2a_dir.resolve())
+        except ValueError as e:
+            raise ValueError(f"Invalid agent id: {agent_id!r}") from e
+        return d
 
     def _inbox_path(self, agent_id: str) -> Path:
-        d = self._a2a_dir / agent_id
-        d.mkdir(parents=True, exist_ok=True)
-        return d / "inbox.jsonl"
+        return self._agent_dir(agent_id) / "inbox.jsonl"
 
     def _outbox_path(self, agent_id: str) -> Path:
-        d = self._a2a_dir / agent_id
-        d.mkdir(parents=True, exist_ok=True)
-        return d / "outbox.jsonl"
+        return self._agent_dir(agent_id) / "outbox.jsonl"
+
+    async def _ensure_agent_exists(self, agent_id: str) -> None:
+        """When a hive store is configured, require the agent id to exist."""
+        if self._store is None:
+            return
+        agents = await self._store.list_agents()
+        if not any(a.agent_id == agent_id for a in agents):
+            raise AgentNotFoundError(f"Agent not found: {agent_id}")
 
     async def send(self, message: A2AMessage) -> None:
         """Write to sender's outbox AND recipient's inbox."""
+        await self._ensure_agent_exists(message.from_agent)
+        await self._ensure_agent_exists(message.to_agent)
         line = message.model_dump_json() + "\n"
         outbox = self._outbox_path(message.from_agent)
         inbox = self._inbox_path(message.to_agent)
@@ -82,6 +117,7 @@ class A2AStore:
         limit: int = 20,
     ) -> list[A2AMessage]:
         """Retrieve messages from an agent's inbox."""
+        await self._ensure_agent_exists(agent_id)
         path = self._inbox_path(agent_id)
         if not path.exists():
             return []
@@ -101,6 +137,7 @@ class A2AStore:
 
     async def get_outbox(self, agent_id: str, limit: int = 20) -> list[A2AMessage]:
         """Retrieve messages from an agent's outbox."""
+        await self._ensure_agent_exists(agent_id)
         path = self._outbox_path(agent_id)
         if not path.exists():
             return []
@@ -117,6 +154,7 @@ class A2AStore:
 
     async def get_message(self, agent_id: str, message_id: str) -> A2AMessage | None:
         """Find a specific message by ID in inbox or outbox."""
+        await self._ensure_agent_exists(agent_id)
         for path in [self._inbox_path(agent_id), self._outbox_path(agent_id)]:
             if not path.exists():
                 continue
@@ -158,21 +196,25 @@ class A2AStore:
         return result
 
     async def mark_read(self, agent_id: str, message_id: str) -> None:
+        if not message_id or not message_id.strip():
+            raise ValueError("message_id must be non-empty")
+        await self._ensure_agent_exists(agent_id)
         path = self._inbox_path(agent_id)
         if not path.exists():
             return
         lines = path.read_text().strip().splitlines()
         updated: list[str] = []
         for line in lines:
-            if message_id in line:
-                try:
-                    data = json.loads(line)
-                    data["read"] = True
-                    updated.append(json.dumps(data, default=str))
-                    continue
-                except Exception:
-                    pass
-            updated.append(line)
+            try:
+                data = json.loads(line)
+            except Exception:
+                updated.append(line)
+                continue
+            if data.get("message_id") == message_id:
+                data["read"] = True
+                updated.append(json.dumps(data, default=str))
+            else:
+                updated.append(line)
         path.write_text("\n".join(updated) + "\n" if updated else "")
 
     async def get_pending_requests(self, agent_id: str, limit: int = 5) -> list[A2AMessage]:

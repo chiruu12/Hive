@@ -206,7 +206,7 @@ class AlarmToolkit(Toolkit):
             alarm_id: The alarm ID to cancel.
         """
         await self._ensure_init()
-        ok = await self._store.cancel_alarm(alarm_id)
+        ok = await self._store.cancel_alarm(alarm_id, self._agent_id)
         if ok:
             return f"Alarm {alarm_id} cancelled."
-        return f"Alarm {alarm_id} not found or already fired."
+        return f"Alarm {alarm_id} not found or not owned by you."

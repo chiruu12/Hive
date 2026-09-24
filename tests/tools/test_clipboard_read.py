@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 from hive.tools.clipboard import toolkit as cb
@@ -123,3 +125,79 @@ async def test_helper_nonzero_returncode_is_none(monkeypatch):
 
     monkeypatch.setattr(cb.asyncio, "create_subprocess_exec", fake_exec)
     assert await cb._read_from_system_clipboard() is None
+
+
+class TestReadClipboardSensitiveWarning:
+    @pytest.mark.asyncio
+    async def test_private_key_warns_but_returns_content(self, monkeypatch):
+        pem = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "b3BlbnNzaC1rZXktdjEAAAAA\n"
+            "-----END OPENSSH PRIVATE KEY-----"
+        )
+
+        async def fake() -> str:
+            return pem
+
+        monkeypatch.setattr(cb, "_read_from_system_clipboard", fake)
+        tk = cb.ClipboardToolkit()
+        result = await tk.read_clipboard()
+        assert "WARNING" in result
+        assert "private_key_block" in result
+        assert pem in result  # warns, does not block
+
+    @pytest.mark.asyncio
+    async def test_api_key_warns_and_log_never_leaks_secret(self, monkeypatch, caplog):
+        secret = "sk-ant-" + "a" * 40
+
+        async def fake() -> str:
+            return f"here is the key: {secret}"
+
+        monkeypatch.setattr(cb, "_read_from_system_clipboard", fake)
+        tk = cb.ClipboardToolkit()
+        tk.bind("agent-a")
+        with caplog.at_level(logging.WARNING, logger="hive.tools.clipboard.toolkit"):
+            result = await tk.read_clipboard()
+        assert "openai_or_anthropic_key" in result
+        assert "agent-a" in caplog.text
+        assert "openai_or_anthropic_key" in caplog.text
+        assert secret not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_credential_assignment_warns(self, monkeypatch):
+        async def fake() -> str:
+            return "db settings\npassword: correct-horse-battery-staple"
+
+        monkeypatch.setattr(cb, "_read_from_system_clipboard", fake)
+        tk = cb.ClipboardToolkit()
+        result = await tk.read_clipboard()
+        assert "credential_assignment" in result
+
+    @pytest.mark.asyncio
+    async def test_truncated_sensitive_content_still_warns(self, monkeypatch):
+        payload = ("x" * (cb.MAX_CLIPBOARD_BYTES + 500)) + "\n" + ("ghp_" + "b" * 40)
+
+        async def fake() -> str:
+            return payload
+
+        monkeypatch.setattr(cb, "_read_from_system_clipboard", fake)
+        tk = cb.ClipboardToolkit()
+        result = await tk.read_clipboard()
+        assert "truncated" in result
+        assert "github_token" in result
+
+    @pytest.mark.asyncio
+    async def test_clean_content_has_no_warning(self, monkeypatch):
+        async def fake() -> str:
+            return "https://example.com release notes"
+
+        monkeypatch.setattr(cb, "_read_from_system_clipboard", fake)
+        tk = cb.ClipboardToolkit()
+        result = await tk.read_clipboard()
+        assert "WARNING" not in result
+
+    def test_detector_names_patterns(self):
+        assert cb._detect_sensitive_patterns("nothing sensitive here") == []
+        assert cb._detect_sensitive_patterns("AKIA" + "1" * 16) == ["aws_access_key_id"]
+        jwt = "eyJ" + "a" * 12 + "." + "b" * 12 + "." + "c" * 12
+        assert "jwt" in cb._detect_sensitive_patterns(f"token {jwt}")

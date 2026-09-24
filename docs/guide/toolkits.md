@@ -54,8 +54,14 @@ tiers:
 **Path jail (restricted mode):** File paths must stay inside the workspace.
 Absolute paths outside the workspace, `../` escapes, tilde/env expansion
 (`~/foo`, `$HOME/foo`), and flag-value file operands (`grep -f /etc/passwd`,
-`sort -o /tmp/out`) are rejected before the command runs. Use
-workspace-relative paths only (`foo`, `./foo`, `sort -o out.txt lines.txt`).
+`sort -o /tmp/out`, `date -r /etc/passwd`) are rejected before the command
+runs. Use workspace-relative paths only (`foo`, `./foo`,
+`sort -o out.txt lines.txt`). The command itself must be a **bare allowlisted
+name** resolved via `PATH` outside the workspace -- `./cat`, `/bin/cat`, and
+other path-form executables are rejected (prevents planted workspace binaries).
+Restricted mode executes via `create_subprocess_exec` (no shell): in-workspace
+globs such as `*.txt` still work (expanded in-process), but fd redirects
+(`>&2`, `2>&1`) and other shell-only forms are rejected.
 
 With dev commands enabled the workspace jail is advisory, not a security
 boundary -- `python -c` or `git` can reach outside the workspace. Run inside
@@ -221,7 +227,9 @@ from hive.runtime import DelegationToolkit
 
 ## SubAgentToolkit
 
-Spawn child agents to handle subtasks. Max depth 2, max 5 children per agent.
+Spawn child agents to handle subtasks. Parents get this toolkit; depth-1 children do
+not inherit it by default (no grandchild fan-out). Manager hard limits: max depth 2,
+max 5 children per agent (relevant if `tools.sub_agent_toolkits` re-enables nesting).
 
 ```python
 from hive.tools.sub_agents.toolkit import SubAgentToolkit
@@ -276,19 +284,30 @@ from hive.tools.world.toolkit import WorldToolkit
 
 ## MCPToolkit
 
-Connect to external MCP servers and use their tools.
+Connect to external MCP servers and use their tools -- local servers over stdio, or remote servers over SSE / Streamable HTTP. See [MCP Tools](mcp.md) for the full guide.
 
 ```python
 from hive import MCPToolkit
 
+# Local server (stdio)
 async with await MCPToolkit.from_stdio("npx", ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]) as tk:
     agent = Agent(name="bot", model=Anthropic.lite(), toolkits=[tk])
+
+# Remote server (Streamable HTTP, with auth header)
+async with await MCPToolkit.from_streamable_http(
+    "http://localhost:3001/mcp",
+    headers={"Authorization": "Bearer <token>"},
+) as tk:
+    agent = Agent(name="remote", model=Anthropic.lite(), toolkits=[tk])
 ```
 
 | Method | Description |
 |--------|-------------|
 | `from_stdio(command, args, env, cwd)` | Connect via stdio transport |
-| `from_config(config)` | Connect from config dict |
+| `from_sse(url, headers, timeout, sse_read_timeout)` | Connect via SSE transport |
+| `from_streamable_http(url, headers, timeout, sse_read_timeout)` | Connect via Streamable HTTP transport |
+| `from_url(url, headers, transport, ...)` | Connect with auto-detected transport |
+| `from_config(config)` | Connect from config dict (stdio or remote) |
 | `get_tools()` | Get Hive Tool objects from MCP server |
 | `close()` | Close connection |
 

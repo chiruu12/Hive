@@ -95,6 +95,28 @@ class TestA2AWakeSource:
 
 class TestCompositeWakeSourceCleanup:
     @pytest.mark.asyncio
+    async def test_cancels_pending_sources_when_first_fires(self):
+        # When the first source fires, the losing sources' polling tasks must
+        # be cancelled and reaped, not left polling until their own timeout.
+        class FastSource:
+            async def wait(self) -> str:
+                return "fast_event"
+
+        class NeverSource:
+            async def wait(self) -> str:
+                await asyncio.sleep(999)
+                return "never"
+
+        src = CompositeWakeSource([FastSource(), NeverSource(), NeverSource()], timeout=999)
+        result = await src.wait()
+        assert result == "fast_event"
+        await asyncio.sleep(0.05)  # let the reaped losers finish unwinding
+        leftover = [
+            t for t in asyncio.all_tasks() if t is not asyncio.current_task() and not t.done()
+        ]
+        assert leftover == []
+
+    @pytest.mark.asyncio
     async def test_cancels_inner_tasks_on_own_cancellation(self):
         # When the composite is cancelled (e.g. the heartbeat timer wins the
         # outer race), it must cancel its inner per-source tasks rather than

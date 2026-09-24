@@ -1,137 +1,143 @@
-# Production Readiness Sprint — P0+P1 Items
+# Production Readiness Sprint -- P0+P1 Items
+
+> **Status (2026-07-30):** All tracks below are **shipped** in the released
+> 0.6.2 package (CLI + REST); the size-based log-rotation knobs under Track 4
+> landed afterwards (0.6.3-d). This page is retained as the original
+> sprint brief; the checkmarks are the live inventory. For security posture
+> and migration guidance, see the canonical
+> [Hardening & Security Guide](hardening-guide.md).
 
 ## Context
-The framework has solid internals (1461 tests, clean SOLID) but is missing the operational glue that makes it usable in practice. This sprint adds the commands, endpoints, and safety rails needed for real-world use.
+The framework has solid internals but historically lacked operational glue for
+real-world use. This sprint added the commands, endpoints, and safety rails
+needed for day-to-day operation.
 
 ---
 
-## Track 1: `hive stop` + `hive restart`
+## Track 1: `hive stop` + `hive restart` -- **Shipped**
 **Goal**: Stop/restart the daemon from another terminal.
 
 - Read `.hive/daemon.pid`, validate PID is alive, send SIGTERM
 - Wait for graceful shutdown (poll PID until dead, up to timeout)
 - `restart` = stop + start
-- Fix broken `scripts/stop.sh`
 
-**Files**: `src/hive/cli/main.py` (new commands)
+**Files**: `src/hive/cli/main.py`
 
 ---
 
-## Track 2: `hive config show|set|validate`
+## Track 2: `hive config show|set|validate` -- **Shipped**
 **Goal**: View, edit, and validate config from CLI.
 
-- `hive config` — show current config (merged from file + env)
-- `hive config set <key> <value>` — update a config field
-- `hive config validate` — check config without starting daemon
+- `hive config` -- show persisted YAML
+- `hive config --effective` -- show YAML plus `.env`/environment overrides
+- `hive config --live` -- show scoped API/embedded-daemon memory via REST
+- `hive config <key> <value>` -- update a config field with reload/restart status
+- `hive config --apply-secure` -- merge the package-shipped production template
+- `hive config --validate` -- check config without starting daemon
 
-**Files**: `src/hive/cli/main.py` (new command), `src/hive/config.py` (add set/validate methods)
+**Files**: `src/hive/cli/main.py`, `src/hive/config.py`
 
 ---
 
-## Track 3: `hive edit <agent>`
+## Track 3: `hive edit <agent>` -- **Shipped**
 **Goal**: Change agent properties after spawn.
 
-- `hive edit <agent> --model <model>` — switch model
-- `hive edit <agent> --role <role>` — change role
-- Daemon's provider cache already detects model changes
-
-**Files**: `src/hive/cli/main.py` (new command), `src/hive/server/routes/agents.py` (PATCH endpoint)
-
----
-
-## Track 4: Log Rotation
-**Goal**: Prevent unbounded log growth.
-
-- Size-based rotation in `LogWriter`
-- Configurable max size + retention count
-- Add `log_max_bytes` and `log_max_files` to config
-
-**Files**: `src/hive/logging/writer.py`, `src/hive/config.py`
-
----
-
-## Track 5: Daemon Health Command
-**Goal**: Show daemon status, uptime, cycles, PID.
-
-- `hive daemon` — show PID, uptime, cycle count, budget, agent summary
-- Read PID file, check process is alive
-- If server running, query `/status` and `/budget`
-
-**Files**: `src/hive/cli/main.py` (new command)
-
----
-
-## Track 6: Agent History CLI
-**Goal**: Show what an agent did over time.
-
-- `hive history <agent>` — show goals, status changes, tool calls
-- Read from DB (goals table) and log files
-
-**Files**: `src/hive/cli/main.py` (new command)
-
----
-
-## Track 7: Profiles CLI
-**Goal**: List and inspect available profiles.
-
-- `hive profiles` — list all profiles in `profiles/` directory
-- `hive profiles show <name>` — display a profile's YAML
-
-**Files**: `src/hive/cli/main.py` (new command)
-
----
-
-## Track 8: Pause/Resume
-**Goal**: Pause/resume individual agents or freeze the whole daemon.
-
-- `hive pause <agent>` — set agent status to paused (per-agent, SQLite)
-- `hive resume <agent>` — restore to idle
-- `hive pause --all` — pause every live agent individually (not daemon freeze)
-- `hive daemon pause` / `hive daemon resume` — daemon-wide `ManualPauseGuard` + `.hive/daemon.paused`
-- `POST /agents/{id}/pause` and `POST /agents/{id}/resume` — per-agent
-- `POST /daemon/pause` and `POST /daemon/resume` — in-process daemon freeze (`hive serve --with-daemon`)
+- `hive edit <agent> --model <model>` -- switch model
+- `hive edit <agent> --role <role>` -- change role
 
 **Files**: `src/hive/cli/main.py`, `src/hive/server/routes/agents.py`
 
 ---
 
-## Track 9: `PATCH /agents/{id}` API
-**Goal**: Update agent properties via REST.
+## Track 4: Log Rotation -- **Shipped**
+**Goal**: Prevent unbounded log growth.
 
-- Update model, role, status fields
-- Returns updated agent state
+- Retention janitor covers run-log dirs via `retention.max_runs`
+- Size-based rotation shipped (0.6.3-d): `retention.log_max_bytes` caps each
+  run-log JSONL stream and rotates it to `<name>.1`, `<name>.2`, ... keeping
+  `retention.log_max_files` generations. Default `0` = off; restart-required.
+
+**Files**: `src/hive/logging/writer.py`, `src/hive/config.py`,
+`src/hive/daemon/loop.py`
+
+---
+
+## Track 5: Daemon Health Command -- **Shipped**
+**Goal**: Show daemon status, uptime, cycles, PID.
+
+- `hive daemon` / `hive status` -- PID, uptime, cycle count, budget, agent summary
+- `hive doctor` -- environment + config diagnostics (collaboration-safety,
+  unlimited spend budget, `event_log_fsync` off, placeholder API key warns)
+
+**Files**: `src/hive/cli/main.py`, `src/hive/daemon/diagnostics.py`
+
+---
+
+## Track 6: Agent History CLI -- **Shipped**
+**Goal**: Show what an agent did over time.
+
+- `hive history <agent>` -- goals, status changes, tool calls
+
+**Files**: `src/hive/cli/main.py`
+
+---
+
+## Track 7: Profiles CLI -- **Shipped**
+**Goal**: List and inspect available profiles.
+
+- `hive profiles` -- list profiles
+- `hive profiles <name>` -- display a profile's YAML and resolved source
+
+**Files**: `src/hive/cli/main.py`
+
+---
+
+## Track 8: Pause/Resume -- **Shipped**
+**Goal**: Pause/resume individual agents or freeze the whole daemon.
+
+- `hive pause <agent>` / `hive resume <agent>` / `hive pause --all`
+- `hive daemon pause` / `hive daemon resume`
+- REST pause/resume routes for agents and daemon
+
+**Files**: `src/hive/cli/main.py`, `src/hive/server/routes/agents.py`
+
+---
+
+## Track 9: `PATCH /agents/{id}` API -- **Shipped**
+**Goal**: Update agent properties via REST.
 
 **Files**: `src/hive/server/routes/agents.py`
 
 ---
 
-## Track 10: Config API Endpoints
+## Track 10: Config API Endpoints -- **Shipped**
 **Goal**: Read/write config via REST.
 
-- `GET /config` — return current config
-- `PATCH /config` — update config fields (partial)
+- `GET /config` -- return current config
+- `PATCH /config` -- update config fields (partial)
 
 **Files**: `src/hive/server/routes/system.py`
 
 ---
 
-## Track 11: `GET /agents/{id}/history` API
+## Track 11: `GET /agents/{id}/history` API -- **Shipped**
 **Goal**: Agent timeline via REST.
-
-- Return goals, status changes, events for an agent
-- Paginated with limit/offset
 
 **Files**: `src/hive/server/routes/agents.py`
 
 ---
 
-## Implementation Order
-1. Track 1: stop/restart (critical operational gap)
-2. Track 5: daemon health (quick, high value)
-3. Track 2: config CLI (setup experience)
-4. Track 3: agent edit + Track 9: PATCH API (agent management)
-5. Track 7: profiles CLI (discovery)
-6. Track 4: log rotation (safety)
-7. Track 6: agent history + Track 11: history API (observability)
-8. Track 8: pause/resume (control)
-9. Track 10: config API (completeness)
+## Still open
+
+- Flipping global `guardrails.enabled` / `approval.enabled` defaults (deferred
+  to the 0.7.0 product decision -- use `hive config --apply-secure` today)
+- Broader test expansion and open bugfixes (#44/#45/#46) tracked separately
+
+## Production secure profile
+
+For deployments that want collaboration safety without changing local-first
+defaults, run `hive config --apply-secure`. Use
+`hive config --secure-template` to print the package-accessible path for copying
+or inspection. See the [Hardening & Security Guide](hardening-guide.md)
+([migration guide](hardening-guide.md#migration-guide) and
+[deferred work](hardening-guide.md#deferred-work)).

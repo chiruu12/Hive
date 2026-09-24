@@ -1,8 +1,11 @@
 """Tests for event engine, stats manager, and life summaries."""
 
+from pathlib import Path
+from unittest.mock import patch
+
 from hive.world.event_catalog import EVENT_MAP, EVENTS
 from hive.world.event_engine import EventEngine
-from hive.world.events import Choice, LifeEvent, StatEffect
+from hive.world.events import Choice, EventOutcome, LifeEvent, StatEffect
 from hive.world.state import WorldState
 from hive.world.stats import StatsManager
 
@@ -126,6 +129,102 @@ def test_event_engine_history_persists(tmp_dir):
 
     engine2 = EventEngine(stats, world, tmp_dir)
     assert len(engine2.get_history("agent-1")) == 1
+
+
+def test_event_engine_eligibility_cooldown_survives_reload(tmp_dir: Path) -> None:
+    """Persisted history must keep cooling down an event after process restart."""
+    stats = StatsManager(tmp_dir)
+    world = WorldState(tmp_dir)
+    engine1 = EventEngine(stats, world, tmp_dir)
+    stats.get("agent-1").cycles_alive = 20
+
+    event = EVENT_MAP["rent_increase"]
+    engine1.apply_choice("agent-1", event, event.choices[0].id, cycle=1)
+    blocked_before = {e.event_id for e in engine1._get_eligible("agent-1", stats.get("agent-1"))}
+    assert event.event_id not in blocked_before
+
+    engine2 = EventEngine(stats, world, tmp_dir)
+    assert len(engine2.get_history("agent-1")) == 1
+    blocked_after = {e.event_id for e in engine2._get_eligible("agent-1", stats.get("agent-1"))}
+    assert event.event_id not in blocked_after
+
+
+def test_event_engine_corrupt_history_skipped(tmp_dir: Path) -> None:
+    """Malformed / blank JSONL lines must not poison load or block new outcomes."""
+    good = EventOutcome(
+        agent_id="agent-1",
+        event_id="ok_event",
+        event_name="OK",
+        choice_id="go",
+        choice_description="Go",
+        cycle=1,
+    )
+    history = tmp_dir / "event_history.jsonl"
+    history.write_text(
+        "\n".join(
+            [
+                "{not json",
+                "",
+                "   ",
+                good.model_dump_json(),
+                '{"agent_id": "agent-2", "event_id": 123}',  # schema mismatch
+                '{"torn":',
+            ]
+        )
+        + "\n"
+    )
+
+    stats = StatsManager(tmp_dir)
+    world = WorldState(tmp_dir)
+    engine = EventEngine(stats, world, tmp_dir)
+
+    loaded = engine.get_history()
+    assert len(loaded) == 1
+    assert loaded[0].event_id == "ok_event"
+    assert loaded[0].agent_id == "agent-1"
+
+    event = LifeEvent(
+        event_id="after_corrupt",
+        name="After",
+        description="Still works",
+        category="test",
+        choices=[Choice(id="go", description="Go", stat_effects=[])],
+    )
+    engine.apply_choice("agent-2", event, "go", cycle=2)
+    assert len(engine.get_history("agent-2")) == 1
+
+
+def test_event_engine_persist_failure_keeps_in_memory(tmp_dir: Path) -> None:
+    """Disk write failure must not crash apply_choice; in-memory outcome remains."""
+    import builtins
+
+    stats = StatsManager(tmp_dir)
+    world = WorldState(tmp_dir)
+    engine = EventEngine(stats, world, tmp_dir)
+    event = LifeEvent(
+        event_id="disk_full",
+        name="Disk Full",
+        description="Test",
+        category="test",
+        choices=[Choice(id="go", description="Go", stat_effects=[])],
+    )
+    history_path = engine._history_path
+    assert history_path is not None
+    real_open = builtins.open
+
+    def _open(file: object, mode: str = "r", *args: object, **kwargs: object):
+        if Path(file) == history_path and "a" in mode:
+            raise OSError("disk full")
+        return real_open(file, mode, *args, **kwargs)
+
+    with patch("builtins.open", side_effect=_open):
+        outcome = engine.apply_choice("agent-1", event, "go", cycle=1)
+
+    assert outcome.event_id == "disk_full"
+    assert len(engine.get_history("agent-1")) == 1
+    # Failed write left nothing durable for the next process.
+    engine2 = EventEngine(stats, world, tmp_dir)
+    assert engine2.get_history("agent-1") == []
 
 
 def test_event_catalog_valid():

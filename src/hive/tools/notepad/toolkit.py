@@ -103,7 +103,12 @@ class NotepadManager:
         return "Notepad cleared."
 
     def read_other(self, target_agent_id: str) -> str:
+        self._validate_id(target_agent_id)
         path = self._journals_dir / target_agent_id / "notepad.md"
+        try:
+            path.resolve().relative_to(self._journals_dir.resolve())
+        except ValueError as e:
+            raise ValueError(f"Invalid agent ID: {target_agent_id!r}") from e
         if not path.exists():
             return f"No notepad found for agent {target_agent_id}."
         return path.read_text()

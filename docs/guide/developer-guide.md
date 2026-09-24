@@ -761,6 +761,29 @@ mcp = await MCPToolkit.from_config({
 })
 ```
 
+**Remote servers (SSE / Streamable HTTP):**
+
+```python
+# Streamable HTTP -- the current MCP standard, usually at /mcp
+mcp = await MCPToolkit.from_streamable_http(
+    "http://localhost:3001/mcp",
+    headers={"Authorization": "Bearer <token>"},
+)
+
+# SSE (legacy), or auto-detected from the URL
+mcp = await MCPToolkit.from_sse("http://localhost:3001/sse")
+mcp = await MCPToolkit.from_url("http://localhost:3001/sse")
+
+# Remote via config dict
+mcp = await MCPToolkit.from_config({
+    "url": "http://localhost:3001/sse",
+    "headers": {"Authorization": "Bearer <token>"},
+})
+```
+
+Connection failures raise `hive.MCPConnectionError`. See the
+[MCP Tools guide](mcp.md) for transports, timeouts, and config details.
+
 **Manual lifecycle (without context manager):**
 
 ```python

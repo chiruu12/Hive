@@ -1,36 +1,96 @@
 """Agent profile - YAML-driven agent configuration."""
 
+from __future__ import annotations
+
 import importlib.resources
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 
 import yaml
 from pydantic import BaseModel
 
 from hive.errors import ProfileNotFoundError
 
-
-def default_profiles_dir() -> Path:
-    """Find bundled profiles: check CWD first, then package data."""
-    cwd_profiles = Path.cwd() / "profiles"
-    if cwd_profiles.exists():
-        return cwd_profiles
-    try:
-        ref = importlib.resources.files("hive") / "profiles"
-        return Path(str(ref))
-    except (TypeError, FileNotFoundError):
-        return cwd_profiles
-
-
-def resolve_profiles_dir(hive_dir: Path | None = None) -> Path:
-    """Unified profile directory: ``profiles_dir`` config/env, then bundled defaults."""
+if TYPE_CHECKING:
     from hive.config import HiveConfig
 
-    cfg = HiveConfig.load(hive_dir)
+
+ProfileSource = Literal["environment", "config", "project", "package"]
+
+
+@dataclass(frozen=True)
+class ProfileDirectory:
+    """Resolved profile directory plus the operator-visible source."""
+
+    path: Path
+    source: ProfileSource
+
+
+def bundled_profiles_dir() -> Path:
+    """Return the installed package's profile directory, with a source-tree fallback."""
+    try:
+        package_path = Path(str(importlib.resources.files("hive") / "profiles"))
+        if package_path.is_dir():
+            return package_path
+    except (TypeError, FileNotFoundError):
+        package_path = Path(__file__).resolve().parent.parent / "profiles"
+
+    source_path = Path(__file__).resolve().parents[3] / "profiles"
+    return source_path if source_path.is_dir() else package_path
+
+
+def secure_config_template_path() -> Path:
+    """Return the canonical, package-shipped secure config example."""
+    path = bundled_profiles_dir() / "_secure.yaml.example"
+    if not path.is_file():
+        raise FileNotFoundError(f"Secure config template not found: {path}")
+    return path
+
+
+def default_profiles_dir(project_root: Path | None = None) -> Path:
+    """Find project profiles first, then package data."""
+    root = project_root or Path.cwd()
+    project_profiles = root / "profiles"
+    if project_profiles.is_dir():
+        return project_profiles
+    packaged = bundled_profiles_dir()
+    return packaged if packaged.is_dir() else project_profiles
+
+
+def profile_directory_info(
+    hive_dir: Path | None = None,
+    *,
+    config: HiveConfig | None = None,
+) -> ProfileDirectory:
+    """Resolve the profile directory and identify which source selected it."""
+    from hive.config import HiveConfig, get_env
+
+    cfg = config or HiveConfig.load(hive_dir)
+    root = hive_dir.parent if hive_dir else Path.cwd()
     if cfg.profiles_dir:
         path = Path(cfg.profiles_dir).expanduser()
-        root = hive_dir.parent if hive_dir else Path.cwd()
-        return path if path.is_absolute() else (root / path)
-    return default_profiles_dir()
+        resolved = path if path.is_absolute() else (root / path)
+        source: ProfileSource = "environment" if get_env("HIVE_PROFILES_DIR") else "config"
+        return ProfileDirectory(resolved, source)
+
+    project_profiles = root / "profiles"
+    if project_profiles.is_dir():
+        return ProfileDirectory(project_profiles, "project")
+
+    packaged = bundled_profiles_dir()
+    if packaged.is_dir():
+        return ProfileDirectory(packaged, "package")
+    return ProfileDirectory(project_profiles, "project")
+
+
+def resolve_profiles_dir(
+    hive_dir: Path | None = None,
+    *,
+    config: HiveConfig | None = None,
+) -> Path:
+    """Unified profile directory: config/env, project root, then package data."""
+    return profile_directory_info(hive_dir, config=config).path
 
 
 class Personality(BaseModel):
@@ -73,7 +133,7 @@ class AgentProfile(BaseModel):
     skills: list[str] = []
 
     @classmethod
-    def from_yaml(cls, path: Path) -> "AgentProfile":
+    def from_yaml(cls, path: Path) -> AgentProfile:
         """Load agent profile from a YAML file."""
         from hive.config import get_config
 
@@ -88,7 +148,7 @@ class AgentProfile(BaseModel):
         return profile
 
     @classmethod
-    def from_preset(cls, preset_name: str, profiles_dir: Path) -> "AgentProfile":
+    def from_preset(cls, preset_name: str, profiles_dir: Path) -> AgentProfile:
         """Load a preset agent profile by name."""
         path = profiles_dir / f"{preset_name}.yaml"
         if not path.exists():

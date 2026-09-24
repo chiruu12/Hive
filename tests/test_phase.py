@@ -140,6 +140,21 @@ class TestCostBudgetGuard:
         gate = PhaseGate(phase=CyclePhase.GOAL_PURSUIT, agent_id="a", cycle_num=1)
         assert await guard.should_proceed(gate) is False
 
+    @pytest.mark.asyncio
+    async def test_blocks_when_at_capacity_not_exceeded(self):
+        """Fully reserved budget must block even before spent totals trip is_exceeded."""
+
+        class FakeBudget:
+            def is_exceeded(self):
+                return False
+
+            def is_at_capacity(self):
+                return True
+
+        guard = CostBudgetGuard(budget=FakeBudget())
+        gate = PhaseGate(phase=CyclePhase.GOAL_GENERATION, agent_id="a", cycle_num=1)
+        assert await guard.should_proceed(gate) is False
+
 
 # ---------------------------------------------------------------------------
 # HookRegistry guard integration

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from hive.tools.notepad import NotepadManager, NotepadToolkit, Preset
 
 
@@ -43,6 +45,19 @@ class TestNotepadManager:
         manager = NotepadManager(tmp_path)
         content = manager.read_other("ghost-agent")
         assert "No notepad found" in content
+
+    @pytest.mark.parametrize(
+        "bad_id",
+        ["", "../escape", "foo/bar", "foo\\bar", "a/../../etc", ".."],
+    )
+    def test_read_other_rejects_traversal_ids(self, tmp_path: Path, bad_id: str):
+        manager = NotepadManager(tmp_path)
+        manager.write("legit-agent", "safe note")
+        with pytest.raises(ValueError, match="Invalid agent ID"):
+            manager.read_other(bad_id)
+        # Own-agent paths use the same validator.
+        with pytest.raises(ValueError, match="Invalid agent ID"):
+            manager.read(bad_id)
 
     def test_list_agents_with_journals(self, tmp_path: Path):
         manager = NotepadManager(tmp_path)

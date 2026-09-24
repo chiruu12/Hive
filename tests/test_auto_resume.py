@@ -185,6 +185,95 @@ class TestShutdownCheckpoint:
         assert active_after["status"] == "active"
 
 
+class TestResumeIdentityRestore:
+    @pytest.mark.asyncio
+    async def test_resume_restores_missing_identity_from_checkpoint(self, hive_dir: Path) -> None:
+        """When the identity file is gone, resume fills it from the checkpoint."""
+        from hive.agents.identity import AgentIdentity
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        await _seed_agent(store, "agent-id1")
+
+        identity = AgentIdentity(
+            agent_id="agent-id1",
+            display_name="RestoredName",
+            narrative="chapter one",
+        )
+        suffering = SufferingState(agent_id="agent-id1")
+        cp_mgr = CheckpointManager(hive_dir)
+        ctx = ExecutionContext(
+            store=store,
+            comms_dir=hive_dir / "comms",
+            memory_dir=hive_dir / "agent_memory",
+        )
+        cp_mgr.save("agent-id1", "daemon_shutdown", suffering, identity, ctx, [])
+
+        # Simulate lost identity file after checkpoint.
+        id_path = hive_dir / "identity" / "agent-id1.json"
+        if id_path.exists():
+            id_path.unlink()
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs", fresh=False)
+
+        async def _no_run(max_cycles: int | None = None) -> None:
+            daemon._running = False
+
+        daemon._run = _no_run  # type: ignore[assignment]
+
+        with patch("hive.daemon.loop.create_runtime_provider", side_effect=_mock_provider):
+            await daemon.start()
+
+        loaded = daemon._identity.load("agent-id1")
+        assert loaded is not None
+        assert loaded.display_name == "RestoredName"
+        assert loaded.narrative == "chapter one"
+
+    @pytest.mark.asyncio
+    async def test_resume_does_not_overwrite_existing_identity(self, hive_dir: Path) -> None:
+        """On-disk identity wins over an older checkpoint snapshot."""
+        from hive.agents.identity import AgentIdentity, IdentityManager
+
+        store = HiveStore(hive_dir / "hive.db")
+        await store.initialize()
+        await _seed_agent(store, "agent-id2")
+
+        old = AgentIdentity(
+            agent_id="agent-id2",
+            display_name="CheckpointName",
+            narrative="old",
+        )
+        live = AgentIdentity(
+            agent_id="agent-id2",
+            display_name="LiveName",
+            narrative="newer on disk",
+        )
+        suffering = SufferingState(agent_id="agent-id2")
+        cp_mgr = CheckpointManager(hive_dir)
+        ctx = ExecutionContext(
+            store=store,
+            comms_dir=hive_dir / "comms",
+            memory_dir=hive_dir / "agent_memory",
+        )
+        cp_mgr.save("agent-id2", "daemon_shutdown", suffering, old, ctx, [])
+        IdentityManager(hive_dir).save(live)
+
+        daemon = HiveDaemon(hive_dir, heartbeat=0, logs_dir=hive_dir.parent / "logs", fresh=False)
+
+        async def _no_run(max_cycles: int | None = None) -> None:
+            daemon._running = False
+
+        daemon._run = _no_run  # type: ignore[assignment]
+
+        with patch("hive.daemon.loop.create_runtime_provider", side_effect=_mock_provider):
+            await daemon.start()
+
+        loaded = daemon._identity.load("agent-id2")
+        assert loaded is not None
+        assert loaded.display_name == "LiveName"
+        assert loaded.narrative == "newer on disk"
+
+
 class TestResumeOnStart:
     @pytest.mark.asyncio
     async def test_resume_restores_agents(self, hive_dir: Path) -> None:

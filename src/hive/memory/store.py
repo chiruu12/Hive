@@ -691,15 +691,17 @@ class HiveStore:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
 
-    async def resolve_session(self, user_id: str, session_key: str) -> dict[str, Any] | None:
-        """Find the most recent session for a (user_id, session_key) pair."""
+    async def resolve_session(
+        self, user_id: str, session_key: str, agent_id: str
+    ) -> dict[str, Any] | None:
+        """Find the most recent session for a (user_id, session_key, agent_id) triple."""
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """SELECT * FROM sessions
-                   WHERE user_id = ? AND session_key = ?
+                   WHERE user_id = ? AND session_key = ? AND agent_id = ?
                    ORDER BY started_at DESC LIMIT 1""",
-                (user_id, session_key),
+                (user_id, session_key, agent_id),
             ) as cursor:
                 row = await cursor.fetchone()
                 return dict(row) if row else None
@@ -1194,11 +1196,12 @@ class HiveStore:
             )
             await db.commit()
 
-    async def cancel_alarm(self, alarm_id: str) -> bool:
+    async def cancel_alarm(self, alarm_id: str, agent_id: str) -> bool:
+        """Cancel a pending alarm owned by ``agent_id``. Returns True if deleted."""
         async with self._connect() as db:
             cursor = await db.execute(
-                "DELETE FROM alarms WHERE alarm_id = ? AND status = 'pending'",
-                (alarm_id,),
+                "DELETE FROM alarms WHERE alarm_id = ? AND agent_id = ? AND status = 'pending'",
+                (alarm_id, agent_id),
             )
             await db.commit()
             return cursor.rowcount > 0

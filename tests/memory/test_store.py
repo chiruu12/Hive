@@ -305,10 +305,22 @@ class TestMigrationV3:
         await store.initialize()
         await store.create_session("s1", "a1", "task", user_id="alice", session_key="chat-1")
 
-        resolved = await store.resolve_session("alice", "chat-1")
+        resolved = await store.resolve_session("alice", "chat-1", "a1")
         assert resolved is not None and resolved["session_id"] == "s1"
-        assert await store.resolve_session("bob", "chat-1") is None
+        assert await store.resolve_session("bob", "chat-1", "a1") is None
+        assert await store.resolve_session("alice", "chat-1", "a2") is None
         assert [s["session_id"] for s in await store.list_sessions(user_id="alice")] == ["s1"]
+
+    @pytest.mark.asyncio
+    async def test_session_key_scoped_per_agent(self, tmp_path: Path) -> None:
+        """Same (user, session_key) may bind independently per agent_id."""
+        store = HiveStore(tmp_path / "state.db")
+        await store.initialize()
+        await store.create_session("sess-a", "agent-a", "task", user_id="alice", session_key="chat")
+        await store.create_session("sess-b", "agent-b", "task", user_id="alice", session_key="chat")
+
+        assert (await store.resolve_session("alice", "chat", "agent-a"))["session_id"] == "sess-a"
+        assert (await store.resolve_session("alice", "chat", "agent-b"))["session_id"] == "sess-b"
 
 
 class TestConcurrencySettings:
@@ -497,3 +509,34 @@ class TestCascades:
         assert version == LATEST_SCHEMA_VERSION
         assert row is not None and row[0] == "obj"  # data recovered, not lost
         assert leftover is None
+
+
+class TestActiveGoalsMap:
+    @pytest.mark.asyncio
+    async def test_map_matches_individual_lookups(self, tmp_path: Path) -> None:
+        """The batch map must equal N get_active_goal calls (the N+1 it replaces)."""
+        store = HiveStore(tmp_path / "state.db")
+        await store.initialize()
+        await store.save_goal("g1", "a1", "obj one", priority=1)
+        await store.save_goal("g2", "a2", "obj two")
+
+        goals_map = await store.get_active_goals_map()
+        expected = {}
+        for agent_id in ("a1", "a2", "a3"):
+            goal = await store.get_active_goal(agent_id)
+            if goal is not None:
+                expected[agent_id] = goal["objective"]
+
+        assert goals_map == expected == {"a1": "obj one", "a2": "obj two"}
+
+    @pytest.mark.asyncio
+    async def test_map_excludes_inactive_goals(self, tmp_path: Path) -> None:
+        store = HiveStore(tmp_path / "state.db")
+        await store.initialize()
+        await store.save_goal("g1", "a1", "done obj")
+        await store.complete_goal("g1")
+        await store.save_goal("g2", "a2", "abandoned obj")
+        await store.abandon_goal("g2")
+        await store.save_goal("g3", "a3", "still active")
+
+        assert await store.get_active_goals_map() == {"a3": "still active"}

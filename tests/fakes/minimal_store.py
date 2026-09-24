@@ -223,9 +223,15 @@ class MinimalStore:
     async def touch_session(self, session_id: str) -> None:
         return None
 
-    async def resolve_session(self, user_id: str, session_key: str) -> dict[str, Any] | None:
+    async def resolve_session(
+        self, user_id: str, session_key: str, agent_id: str
+    ) -> dict[str, Any] | None:
         for row in self._sessions.values():
-            if row.get("user_id") == user_id and row.get("session_key") == session_key:
+            if (
+                row.get("user_id") == user_id
+                and row.get("session_key") == session_key
+                and row.get("agent_id") == agent_id
+            ):
                 return row
         return None
 
@@ -380,10 +386,11 @@ class MinimalStore:
     async def list_all_pending_alarms(self) -> list[dict[str, Any]]:
         return [a for a in self._alarms.values() if not a["fired"]]
 
-    async def cancel_alarm(self, alarm_id: str) -> bool:
-        if alarm_id not in self._alarms:
+    async def cancel_alarm(self, alarm_id: str, agent_id: str) -> bool:
+        alarm = self._alarms.get(alarm_id)
+        if alarm is None or alarm["agent_id"] != agent_id or alarm["fired"]:
             return False
-        self._alarms[alarm_id]["fired"] = True
+        alarm["fired"] = True
         return True
 
     async def save_delegation(

@@ -1,12 +1,15 @@
 """Tests for SubAgentManager and SubAgentToolkit."""
 
+import json
 from pathlib import Path
 
 import pytest
 
 from hive.agents.state import AgentState, AgentStatus
 from hive.memory.store import HiveStore
+from hive.tools.notepad import NotepadManager
 from hive.tools.sub_agents import MAX_CHILDREN, SubAgentManager
+from hive.tools.sub_agents.toolkit import SubAgentToolkit
 
 
 @pytest.fixture
@@ -188,3 +191,152 @@ class TestSubAgentManager:
             task="something",
         )
         assert child.model == "test-model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bad_name",
+        [
+            "",
+            "   ",
+            "../escape",
+            "./../../plugins/x",
+            "foo/bar",
+            "foo\\bar",
+            "has space",
+            "evil@name",
+            "..",
+        ],
+    )
+    async def test_spawn_rejects_traversal_names(
+        self,
+        manager: SubAgentManager,
+        store: HiveStore,
+        parent_agent: AgentState,
+        bad_name: str,
+    ):
+        with pytest.raises(ValueError, match="Invalid sub-agent name"):
+            await manager.spawn(
+                parent_agent_id="parent-001",
+                name=bad_name,
+                role="helper",
+                task="should not spawn",
+            )
+        children = await store.list_sub_agents("parent-001")
+        assert children == []
+
+    @pytest.mark.asyncio
+    async def test_spawn_workspace_stays_under_workspaces_root(
+        self, manager: SubAgentManager, store: HiveStore, parent_agent: AgentState, tmp_path: Path
+    ):
+        child = await manager.spawn(
+            parent_agent_id="parent-001",
+            name="safe-name",
+            role="helper",
+            task="ok",
+        )
+        workspace = Path(child.workspace).resolve()
+        root = (tmp_path / "workspaces").resolve()
+        assert workspace.relative_to(root)
+        assert child.agent_id.startswith("sub-safe-name-")
+        assert "/" not in child.agent_id
+        assert ".." not in child.agent_id
+
+
+class TestSubAgentReadIDOR:
+    """Read tools must enforce the same parent ownership check as write/terminate."""
+
+    @pytest.fixture
+    async def peer_child(
+        self, manager: SubAgentManager, store: HiveStore, parent_agent: AgentState, tmp_path: Path
+    ) -> str:
+        peer = AgentState(
+            agent_id="parent-peer",
+            name="peer",
+            role="Other parent",
+            model="test-model",
+            status=AgentStatus.IDLE,
+            workspace=str(tmp_path / "workspaces" / "parent-peer"),
+        )
+        await store.save_agent(peer)
+        child = await manager.spawn(
+            parent_agent_id="parent-peer",
+            name="secret",
+            role="helper",
+            task="peer-private task",
+        )
+        await store.complete_sub_agent(child.agent_id, "peer secret result")
+        return child.agent_id
+
+    @pytest.mark.asyncio
+    async def test_status_denies_non_owner(
+        self,
+        manager: SubAgentManager,
+        store: HiveStore,
+        parent_agent: AgentState,
+        peer_child: str,
+    ) -> None:
+        tk = SubAgentToolkit(manager, store, agent_id="parent-001")
+        result = await tk.get_sub_agent_status(peer_child)
+        assert "own sub-agents" in result
+        assert "peer-private" not in result
+        assert "peer secret" not in result
+
+    @pytest.mark.asyncio
+    async def test_result_denies_non_owner(
+        self,
+        manager: SubAgentManager,
+        store: HiveStore,
+        parent_agent: AgentState,
+        peer_child: str,
+    ) -> None:
+        tk = SubAgentToolkit(manager, store, agent_id="parent-001")
+        result = await tk.get_sub_agent_result(peer_child)
+        assert "own sub-agents" in result
+        assert "peer secret result" not in result
+
+    @pytest.mark.asyncio
+    async def test_journal_denies_non_owner(
+        self,
+        manager: SubAgentManager,
+        store: HiveStore,
+        parent_agent: AgentState,
+        peer_child: str,
+        tmp_path: Path,
+    ) -> None:
+        notepad = NotepadManager(tmp_path / "notepads")
+        notepad.write(peer_child, "private journal thoughts")
+        tk = SubAgentToolkit(manager, store, agent_id="parent-001", notepad_manager=notepad)
+        result = await tk.read_sub_agent_journal(peer_child)
+        assert "own sub-agents" in result
+        assert "private journal" not in result
+
+    @pytest.mark.asyncio
+    async def test_owner_can_read_status_and_result(
+        self,
+        manager: SubAgentManager,
+        store: HiveStore,
+        parent_agent: AgentState,
+    ) -> None:
+        child = await manager.spawn(
+            parent_agent_id="parent-001",
+            name="mine",
+            role="helper",
+            task="owned task",
+        )
+        await store.complete_sub_agent(child.agent_id, "owned result")
+        tk = SubAgentToolkit(manager, store, agent_id="parent-001")
+
+        status = json.loads(await tk.get_sub_agent_status(child.agent_id))
+        assert status["id"] == child.agent_id
+        assert status["task"] == "owned task"
+        assert status["result"] == "owned result"
+        assert await tk.get_sub_agent_result(child.agent_id) == "owned result"
+
+    @pytest.mark.asyncio
+    async def test_missing_sub_agent_returns_not_found(
+        self, manager: SubAgentManager, store: HiveStore, parent_agent: AgentState
+    ) -> None:
+        tk = SubAgentToolkit(manager, store, agent_id="parent-001")
+        assert "not found" in await tk.get_sub_agent_status("sub-missing-00000000")
+        assert "not found" in await tk.get_sub_agent_result("sub-missing-00000000")
+        assert "not found" in await tk.read_sub_agent_journal("sub-missing-00000000")

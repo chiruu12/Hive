@@ -72,6 +72,12 @@ class SessionManager:
                 self._persist_result(result)
             except BaseException as e:
                 logger.error("Session %s failed: %s", session_id, e)
+                # Fail-closed: always tear down the subprocess on cancel/error so
+                # a cancelled task cannot leave a CLI process orphaned.
+                try:
+                    await session.terminate()
+                except Exception as term_err:
+                    logger.warning("Session %s cleanup terminate failed: %s", session_id, term_err)
                 self._results[session_id] = SessionResult(
                     session_id=session_id,
                     task=session._task,

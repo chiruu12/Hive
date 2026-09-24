@@ -61,6 +61,7 @@ nav:
     - System Overview: guide/system-overview.md
     - Developer Guide: guide/developer-guide.md
     - Built-in Toolkits: guide/toolkits.md
+    - MCP Tools: guide/mcp.md
     - Daemon Mode: guide/daemon-mode.md
     - Prompt Assembly: guide/prompt-assembly.md
     - Suffering System: guide/suffering.md
@@ -70,6 +71,9 @@ nav:
     - Evals: guide/evals.md
     - Deployment: guide/deployment.md
     - Architecture: guide/architecture.md
+  - Security:
+    - Hardening & Security Guide: hardening-guide.md
+    - Security Audit (2026-07-22 snapshot): security-audit-2026-07-22.md
   - Extending:
     - Extension Points: extending/index.md
   - API Reference:

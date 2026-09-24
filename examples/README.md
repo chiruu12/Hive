@@ -11,8 +11,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
 
 | # | File | What it demonstrates |
 |---|------|---------------------|
-| 1 | [01_quickstart.py](01_quickstart.py) | Minimal agent with `Instructions` — ask a question, get an answer |
-| 2 | [02_tools.py](02_tools.py) | Agent with file/shell/git tools — writes and runs code |
+| 1 | [01_quickstart.py](01_quickstart.py) | Minimal agent with `Instructions` -- ask a question, get an answer |
+| 2 | [02_tools.py](02_tools.py) | Agent with file/shell/git tools -- writes and runs code |
 | 3 | [03_structured_output.py](03_structured_output.py) | Pydantic `response_model` via `run_structured` and `run_once_structured` |
 | 4 | [04_multi_agent.py](04_multi_agent.py) | Lead agent delegates to coder + reviewer |
 | 5 | [05_mcp_tools.py](05_mcp_tools.py) | Connect to MCP servers for external tools |
@@ -21,13 +21,24 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | 8 | [08_workflow_pipeline.py](08_workflow_pipeline.py) | Chain agents in a research → draft → edit pipeline |
 | 9 | [09_error_handling.py](09_error_handling.py) | Status checks, budget limits, max steps, tool error recovery |
 | 10 | [10_multi_provider.py](10_multi_provider.py) | Compare models, tiered routing by task complexity |
-| 11 | [11_notepad_presets.py](11_notepad_presets.py) | Notepad with presets — journal, evolution, custom |
+| 11 | [11_notepad_presets.py](11_notepad_presets.py) | Notepad with presets -- journal, evolution, custom |
 | 12 | [12_web_research.py](12_web_research.py) | Agent that searches the web and writes findings |
-| 13 | [13_instructions_deep_dive.py](13_instructions_deep_dive.py) | All ways to configure agents — Instructions, Persona, response_model, toolkit auto-merge |
+| 13 | [13_instructions_deep_dive.py](13_instructions_deep_dive.py) | All ways to configure agents -- Instructions, Persona, response_model, toolkit auto-merge |
 | 14 | [14_memory_and_comms.py](14_memory_and_comms.py) | Agents that remember things and message each other |
-| 15 | [15_zero_config.py](15_zero_config.py) | Every toolkit with zero setup — just create and go |
-| 21 | [21_production_hardening.py](21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts |
+| 15 | [15_zero_config.py](15_zero_config.py) | Every toolkit with zero setup -- just create and go |
+| 16 | [16_task_management.py](16_task_management.py) | TaskToolkit -- SQLite-backed task CRUD |
+| 17 | [17_knowledge_base.py](17_knowledge_base.py) | KnowledgeToolkit with TF-IDF semantic search |
+| 18 | [18_alarms.py](18_alarms.py) | AlarmToolkit timed reminders (macOS notifications) |
+| 19 | [19_lightweight_server.py](19_lightweight_server.py) | Toolkits as API handlers without a daemon |
+| 20 | [20_memory_backends.py](20_memory_backends.py) | Pluggable semantic memory backends |
+| 21 | [21_production_hardening.py](21_production_hardening.py) | Retry, budget limits, conversation logging, safe binding, config validation, timeouts, secure config template |
+| 22 | [22_voice_agent.py](22_voice_agent.py) | Voice capture → STT → intent → agent (needs `[audio,hotkeys]`) |
 | 23 | [23_streaming_and_capabilities.py](23_streaming_and_capabilities.py) | Token streaming via `on_text`, `supports()` / `availability()` provider introspection |
+| 24 | [24_multi_agent_collaboration.py](24_multi_agent_collaboration.py) | ExchangeRunner -- round-table, pairs, freeform |
+| 26 | [26_structured_extraction.py](26_structured_extraction.py) | Structured extraction from free-form text with Pydantic |
+| 28 | [28_toolkit_workshop.py](28_toolkit_workshop.py) | Build a complete custom toolkit (recipes workshop) |
+
+Intentionally omitted from this index: `test_voice_infra.py` (infra/smoke helper, not a guided example). Numbers 25 and 27 are unused gaps on disk.
 
 ## Running
 
@@ -42,11 +53,23 @@ hive agent run examples/06_cli_agent.yaml
 hive agent chat
 ```
 
+## Demos
+
+Built-in demos showcase the product end-to-end on mock providers -- no API keys needed:
+
+```bash
+hive demo              # list available demos
+hive demo coding-team  # architect + developer + reviewer ship a feature
+hive demo hitl         # shell commands pause for human approval
+hive demo mcp          # agent uses tools from a local MCP server
+```
+
 ## Progression
 
 - **Getting Started** (01, 15): Minimal agent, zero-config toolkits
-- **Tools & Output** (02, 03, 07): File/shell/git tools, structured output, custom toolkits
-- **Agent Intelligence** (11, 12, 13, 14): Notepad presets, web research, instructions, memory
-- **Multi-Agent** (04, 05, 08): Delegation, MCP integration, workflow pipelines
-- **Production** (09, 10, 21): Error handling, budget control, multi-provider routing, hardening
-- **Provider features** (23): Token streaming via `on_text`, capability/availability introspection
+- **Tools & Output** (02, 03, 07, 28): File/shell/git tools, structured output, custom toolkits
+- **Agent Intelligence** (11, 12, 13, 14, 16, 17, 20): Notepad, web research, instructions, memory, tasks, knowledge
+- **Multi-Agent** (04, 05, 08, 24): Delegation, MCP, workflow pipelines, collaboration patterns
+- **Production** (09, 10, 19, 21): Error handling, multi-provider, lightweight server, hardening
+- **Provider / voice** (22, 23): Voice agent blueprint, streaming and capability introspection
+- **Structured data** (26): Extraction with `run_structured`

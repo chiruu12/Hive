@@ -45,10 +45,10 @@ src/hive/
 │   ├── a2a_patterns.py # A2APattern ABC + 5 built-in patterns
 │   ├── registry.py   # PatternRegistry, InteractionPatternRegistry
 │   ├── base.py       # Participant protocol, InteractionPattern ABC
-│   ├── exchange.py   # ExchangeRunner — lightweight orchestrator
-│   ├── runner.py     # ScenarioRunner — end-to-end scenario execution
+│   ├── exchange.py   # ExchangeRunner — Participant orchestrator (SDK path)
+│   ├── runner.py     # ScenarioRunner — AgentSlot eval / scoring path
 │   ├── presets.py    # Pre-built ExchangeConfig factories
-│   └── patterns/     # round_table, pairs, freeform
+│   └── patterns/     # round_table, pairs, freeform (shared freeform address parser)
 ├── memory/           # Persistence layer
 │   ├── store.py      # HiveStore — SQLite via aiosqlite
 │   ├── events.py     # EventLog — JSONL append-only event stream

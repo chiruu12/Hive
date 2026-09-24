@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import platform
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,34 @@ logger = logging.getLogger(__name__)
 
 # Named for byte budget in the hardening spec; enforced on string length (chars).
 MAX_CLIPBOARD_BYTES = 10_000
+
+# Credential-looking patterns that warrant a warning when read back from the
+# OS clipboard (M1 follow-up: warn, never block). Specific formats first; the
+# generic key=value catch-all runs last. Only pattern names are ever logged or
+# surfaced -- matched content is not.
+_SENSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("private_key_block", re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")),
+    ("aws_access_key_id", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("openai_or_anthropic_key", re.compile(r"\bsk-(?:ant-|proj-|or-)?[A-Za-z0-9_-]{20,}\b")),
+    ("github_token", re.compile(r"\b(?:gh[psour]_|github_pat_)[A-Za-z0-9_]{20,}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("huggingface_token", re.compile(r"\bhf_[A-Za-z0-9]{30,}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
+    (
+        "credential_assignment",
+        re.compile(
+            r"\b(?:api[_-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token"
+            r"|secret|password|passwd)\b\s*[:=]\s*[\"']?[A-Za-z0-9_./+~$-]{8,}",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+
+def _detect_sensitive_patterns(text: str) -> list[str]:
+    """Return names of credential-looking patterns present in clipboard text."""
+    return [name for name, pattern in _SENSITIVE_PATTERNS if pattern.search(text)]
 
 
 async def _copy_to_system_clipboard(text: str) -> bool:
@@ -168,11 +197,25 @@ class ClipboardToolkit(Toolkit):
         if not text:
             return "The clipboard is empty."
         if len(text) > MAX_CLIPBOARD_BYTES:
-            return (
+            result = (
                 f"Clipboard content truncated ({len(text)} chars > {MAX_CLIPBOARD_BYTES} limit):\n"
                 f"{text[:MAX_CLIPBOARD_BYTES]}..."
             )
-        return text
+        else:
+            result = text
+        matches = _detect_sensitive_patterns(text)
+        if matches:
+            logger.warning(
+                "read_clipboard matched sensitive patterns (agent=%s): %s",
+                self._agent_id or "?",
+                ", ".join(matches),
+            )
+            result = (
+                "WARNING: clipboard content may contain sensitive credentials "
+                f"(matched: {', '.join(matches)}). Treat it as secret -- avoid relaying "
+                "it into messages, files, or goals.\n" + result
+            )
+        return result
 
     @tool()
     async def copy_note(self, note_id: str) -> str:

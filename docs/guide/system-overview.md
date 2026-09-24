@@ -91,7 +91,7 @@ Built-in toolkits include file, shell, git, web, memory, notepad, comms, a2a, de
 
 ### Multi-agent
 
-- **A2A messaging** -- typed inter-agent messages with collaboration patterns (round-table, pairs, freeform)
+- **A2A messaging** -- typed inter-agent messages with collaboration patterns (round-table, pairs, freeform). `ExchangeRunner` (Participant API) and `ScenarioRunner` / `FreeformPattern` (AgentSlot eval API) share the same freeform address contract -- whisper vs broadcast -- not a silent round-table alias
 - **Sub-agents** -- parent-child spawning with depth and fan-out limits
 - **Delegation** -- route work between agents
 - **Swarm learning** -- cross-agent pattern discovery every 5 daemon cycles
@@ -140,7 +140,9 @@ Pursuit injects identity, mood, and suffering into the **user** message. Generat
 
 ## Safety Defaults
 
-Hive ships with conservative defaults after the 0.7 hardening pass. Highlights:
+Hive ships with conservative defaults after the framework-hardening track
+(released in **0.6.2**; **0.7.0** is the planned release cut for the remaining
+breaking default flips). Highlights:
 
 | Setting | Default | Effect |
 |---------|---------|--------|
@@ -155,7 +157,8 @@ Hive ships with conservative defaults after the 0.7 hardening pass. Highlights:
 
 File and shell tools enforce workspace isolation under `.hive/workspaces/{agent_id}/`. Web and link fetches route through SSRF guards in `url_safety.py`.
 
-Full audit and migration notes: [Hardening Guide](../hardening-guide.md).
+Current posture, deferred work, and migration notes:
+[Hardening & Security Guide](../hardening-guide.md).
 
 ## Config Highlights
 

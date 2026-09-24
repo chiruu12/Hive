@@ -138,6 +138,55 @@ async def test_cycle_timeout_preserves_goal_and_transcript(
 
 
 @pytest.mark.asyncio
+async def test_cycle_timeout_preserves_waiting_hitl(
+    tmp_dir: Any, hive_dir: Any, store: HiveStore
+) -> None:
+    """Timeout must not IDLE+abandon when the agent is HITL-parked."""
+    cfg = HiveConfig()
+    cfg.daemon.cycle_timeout = 1
+    cfg.daemon.preserve_active_goals_on_timeout = False
+    set_config(cfg)
+    cfg.save(hive_dir)
+
+    agent_state = await _seed_agent(store)
+    await store.save_goal("goal-hitl", agent_state.agent_id, "gated work")
+    await store.update_agent_status(agent_state.agent_id, AgentStatus.WAITING)
+    await store.create_approval(
+        "ap-timeout",
+        agent_state.agent_id,
+        "shell_exec",
+        '{"cmd": "ls"}',
+        "hash1",
+        goal_id="goal-hitl",
+    )
+
+    from hive.daemon.loop import HiveDaemon
+
+    daemon = HiveDaemon(hive_dir, heartbeat=0)
+    daemon._store = store
+
+    async def _hanging_cycle(agent: AgentState) -> str:
+        await asyncio.sleep(10)
+        return "waiting_approval"
+
+    daemon._run_agent_cycle = _hanging_cycle  # type: ignore[method-assign]
+
+    sem = asyncio.Semaphore(8)
+    result = await daemon._cycle_runner.run_guarded(
+        agent_state, cycle_timeout=cfg.daemon.cycle_timeout, sem=sem
+    )
+
+    assert result is None
+    updated = await store.get_agent(agent_state.agent_id)
+    assert updated is not None
+    assert updated.status == AgentStatus.WAITING
+    active = await store.get_active_goal(agent_state.agent_id)
+    assert active is not None
+    assert active["goal_id"] == "goal-hitl"
+    assert len(await store.get_pending_approvals(agent_state.agent_id)) == 1
+
+
+@pytest.mark.asyncio
 async def test_cycle_timeout_zero_disables() -> None:
     cfg = HiveConfig()
     cfg.daemon.cycle_timeout = 0

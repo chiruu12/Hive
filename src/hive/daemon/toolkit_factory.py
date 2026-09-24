@@ -46,12 +46,24 @@ _CATALOG_AGENT_ID = "__tool_catalog__"
 
 # Toolkit keys that re-enable high-risk privileges when listed in sub_agent_toolkits.
 _RISKY_SUB_AGENT_TOOLKITS: frozenset[str] = frozenset(
-    {"shell", "git", "delegation", "schedule", "orchestrator", "plugins", "world"}
+    {
+        "shell",
+        "git",
+        "delegation",
+        "schedule",
+        "orchestrator",
+        "plugins",
+        "world",
+        "sub_agents",  # privilege multiplication via nested spawn
+    }
 )
 
 # Secure default allowlist for sub-agents. Parent agents always get the full set.
-# Excludes shell, git, delegation, schedule, orchestrator, world, and plugins —
-# the highest-risk privilege-multiplication surfaces (H3).
+# Excludes shell, git, delegation, schedule, orchestrator, world, plugins, and
+# sub_agents — the highest-risk privilege-multiplication surfaces (H3).
+# Omitting sub_agents prevents depth-1 children from spawning grandchildren
+# (fan-out); re-enable via tools.sub_agent_toolkits only if you accept nesting
+# (still bounded by SubAgentManager MAX_DEPTH / MAX_CHILDREN).
 DEFAULT_SUB_AGENT_TOOLKITS: frozenset[str] = frozenset(
     {
         "file",
@@ -65,7 +77,6 @@ DEFAULT_SUB_AGENT_TOOLKITS: frozenset[str] = frozenset(
         "a2a",
         "task",
         "alarm",
-        "sub_agents",
     }
 )
 
@@ -203,7 +214,13 @@ class ToolkitFactory:
             else:
                 toolkits.append(MemoryToolkit(path=self._ctx.memory_dir))
         if include("comms"):
-            toolkits.append(CommsToolkit(path=self._ctx.comms_dir, guardrails=guardrails))
+            toolkits.append(
+                CommsToolkit(
+                    path=self._ctx.comms_dir,
+                    store=self._store,
+                    guardrails=guardrails,
+                )
+            )
         if include("delegation"):
             toolkits.append(
                 DaemonDelegationToolkit(self._delegation, self._store, guardrails=guardrails)

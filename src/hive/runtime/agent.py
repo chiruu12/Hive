@@ -280,14 +280,16 @@ class Agent:
         tool_map: dict[str, Tool],
         conversation: ConversationMemory,
     ) -> int:
-        """Execute tool calls concurrently, then add results in order. Returns count.
+        """Execute tool calls, then add results in order. Returns count.
 
-        Tool calls within a single model turn run concurrently (``asyncio.gather``),
-        so total wall-time is the slowest tool rather than the sum. Each call is
-        isolated -- an unknown tool or a raised exception produces an error
-        ``tool_result`` and log entry without affecting the others. Results are
-        appended to the conversation in the original ``tool_calls`` order so
-        transcripts and logs stay deterministic.
+        Without an approval gate, tool calls within a single model turn run
+        concurrently (``asyncio.gather``), so total wall-time is the slowest
+        tool rather than the sum. With an approval gate, calls run sequentially
+        and stop at the first PENDING so sibling tools never execute while HITL
+        is parked. Each call is isolated -- an unknown tool or a raised exception
+        produces an error ``tool_result`` and log entry without affecting the
+        others. Results are appended to the conversation in the original
+        ``tool_calls`` order so transcripts and logs stay deterministic.
         """
 
         async def _run_one(tc: Any) -> dict[str, Any]:
@@ -391,7 +393,30 @@ class Agent:
                     "duration_ms": int((time.time() - tool_t0) * 1000),
                 }
 
-        outcomes = await asyncio.gather(*(_run_one(tc) for tc in tool_calls))
+        def _skipped_for_pending(tc: Any) -> dict[str, Any]:
+            return {
+                "tc": tc,
+                "ok": False,
+                "result_text": (
+                    f"Skipped '{tc.name}': earlier tool in this turn is awaiting human approval."
+                ),
+                "log_result": "",
+                "error": "skipped_pending_approval",
+                "duration_ms": 0,
+            }
+
+        if self._approval_gate is not None:
+            # Sequential so the first PENDING can halt siblings before they run.
+            outcomes: list[dict[str, Any]] = []
+            for i, tc in enumerate(tool_calls):
+                outcome = await _run_one(tc)
+                outcomes.append(outcome)
+                if outcome.get("pending_approval"):
+                    for skipped_tc in tool_calls[i + 1 :]:
+                        outcomes.append(_skipped_for_pending(skipped_tc))
+                    break
+        else:
+            outcomes = list(await asyncio.gather(*(_run_one(tc) for tc in tool_calls)))
 
         for outcome in outcomes:
             tc = outcome["tc"]
@@ -582,6 +607,18 @@ class Agent:
                 # Collapse to a single redacted instruction; context is already
                 # folded into the redacted text, so clear it to avoid double-emit.
                 task = task.model_copy(update={"instruction": redacted, "context": {}})
+            # Resume path injects continuation_context as a system message; guard it
+            # the same way so a nudge / pursuit update can't bypass INPUT checks.
+            if continuation_context:
+                ctx_block, continuation_context = self._apply_input_guardrail(continuation_context)
+                if ctx_block is not None:
+                    return TaskResult(
+                        task_id=task.id,
+                        status=TaskStatus.FAILED,
+                        output="",
+                        error=f"blocked by guardrail: {ctx_block}",
+                        duration_seconds=time.time() - t0,
+                    )
 
         tools = self.get_tools()
         tool_map = {t.name: t for t in tools}
@@ -616,12 +653,18 @@ class Agent:
                 self._check_budget_warning()
                 budget_msg = self._check_budget()
                 if budget_msg:
-                    self._write_conversation_log(task.id, conversation.get_messages(), "failed")
+                    output = self._apply_output_guardrail(response.content)
+                    log_messages = conversation.get_messages()
+                    if output != response.content:
+                        log_messages = [*log_messages, Message.assistant(output)]
+                    else:
+                        log_messages = [*log_messages, response]
+                    self._write_conversation_log(task.id, log_messages, "failed")
                     return _finish(
                         TaskResult(
                             task_id=task.id,
                             status=TaskStatus.FAILED,
-                            output=response.content,
+                            output=output,
                             error=budget_msg,
                             steps_taken=steps,
                             tool_calls_made=tool_calls_total,
@@ -750,6 +793,38 @@ class Agent:
             return finding.text
         return text
 
+    def _sanitize_structured_output(
+        self,
+        content: str,
+        parsed: Any,
+        output_type: type[Any],
+    ) -> tuple[str, Any | None, str | None]:
+        """Apply OUTPUT guardrails to structured content.
+
+        Returns ``(output, parsed, error)``. When the guardrail withholds or
+        redaction invalidates the schema, ``parsed`` is ``None`` and ``error``
+        explains why (so callers can fail closed instead of leaking the raw
+        model).
+        """
+        sanitized = self._apply_output_guardrail(content)
+        if sanitized == content:
+            return content, parsed, None
+        if sanitized == "[output withheld by guardrail]":
+            return sanitized, None, "blocked by guardrail"
+        try:
+            from hive.runtime.structured import parse_structured_response
+
+            return sanitized, parse_structured_response(sanitized, output_type), None
+        except Exception as e:
+            logger.warning(
+                "Agent %r: OUTPUT guardrail redacted structured content that "
+                "no longer validates as %s: %s",
+                self.name,
+                getattr(output_type, "__name__", output_type),
+                e,
+            )
+            return sanitized, None, f"guardrail redaction invalidated structured output: {e}"
+
     async def run_structured(
         self,
         task: Task,
@@ -758,6 +833,8 @@ class Agent:
         """One-shot structured output — returns a validated Pydantic model."""
         self._total_cost = 0.0
         self._total_tokens = 0
+        self._cost_warned = False
+        self._tokens_warned = False
         t0 = time.time()
 
         # INPUT guardrails over the full instruction + context (no tools here, so
@@ -790,14 +867,46 @@ class Agent:
                 temperature=self._temperature,
                 max_tokens=self._gen_max_tokens,
             )
+            gen = structured.result
+            self._total_tokens += gen.input_tokens + gen.output_tokens
+            self._total_cost += gen.cost_usd or 0.0
+            self._check_budget_warning()
+            budget_msg = self._check_budget()
+            if budget_msg:
+                output, _parsed, _guard_err = self._sanitize_structured_output(
+                    gen.message.content, structured.parsed, output_type
+                )
+                return StructuredTaskResult(
+                    task_id=task.id,
+                    status=TaskStatus.FAILED,
+                    output=output,
+                    error=budget_msg,
+                    steps_taken=1,
+                    duration_seconds=time.time() - t0,
+                    parsed=None,
+                )
+
+            output, parsed, guard_err = self._sanitize_structured_output(
+                gen.message.content, structured.parsed, output_type
+            )
+            if guard_err is not None:
+                return StructuredTaskResult(
+                    task_id=task.id,
+                    status=TaskStatus.FAILED,
+                    output=output,
+                    error=guard_err,
+                    steps_taken=1,
+                    duration_seconds=time.time() - t0,
+                    parsed=None,
+                )
 
             return StructuredTaskResult(
                 task_id=task.id,
                 status=TaskStatus.COMPLETED,
-                output=structured.result.message.content,
+                output=output,
                 steps_taken=1,
                 duration_seconds=time.time() - t0,
-                parsed=structured.parsed,
+                parsed=parsed,
             )
         except Exception as e:
             logger.error("Structured generation failed: %s", e)
@@ -829,6 +938,12 @@ class Agent:
 
         Returns:
             The agent's final text response.
+
+        Raises:
+            AwaitingApprovalSignal: when a gated tool is pending human approval
+                (same park signal as ``run()`` / ``_run_loop``). Callers that
+                cannot resume should treat this as a parked HITL state, not a
+                soft failure to retry blindly.
         """
         if max_tool_rounds < 0:
             raise ValueError(f"max_tool_rounds must be >= 0, got {max_tool_rounds}")
@@ -887,7 +1002,8 @@ class Agent:
                 return output
 
             messages.append(response)
-            for tc in response.tool_calls:
+            pending_ids: list[str] = []
+            for i, tc in enumerate(response.tool_calls):
                 tool = tool_map.get(tc.name)
                 if tool is None:
                     messages.append(Message.tool_result(tc.id, f"Unknown tool: {tc.name}"))
@@ -905,7 +1021,10 @@ class Agent:
                         )
                         continue
                     if approval.decision is ApprovalDecision.PENDING:
-                        # No persistence in run_once: report back and skip execution.
+                        # Park like _run_loop: keep a well-formed tool_result, then
+                        # raise so we do not soft-skip and let the model invent a
+                        # completion while the tool never ran. Stop siblings so
+                        # ungated tools cannot run while HITL is pending.
                         messages.append(
                             Message.tool_result(
                                 tc.id,
@@ -913,12 +1032,47 @@ class Agent:
                                 f"(approval {approval.approval_id}).",
                             )
                         )
-                        continue
+                        pending_ids.append(approval.approval_id)
+                        for skipped in response.tool_calls[i + 1 :]:
+                            messages.append(
+                                Message.tool_result(
+                                    skipped.id,
+                                    f"Skipped '{skipped.name}': earlier tool in this "
+                                    "turn is awaiting human approval.",
+                                    is_error=True,
+                                )
+                            )
+                        break
                 try:
-                    output = await tool.call(**(tc.arguments or {}))
+                    if self._tool_timeout > 0:
+                        output = await asyncio.wait_for(
+                            tool.call(**(tc.arguments or {})),
+                            timeout=self._tool_timeout,
+                        )
+                    else:
+                        output = await tool.call(**(tc.arguments or {}))
+                    messages.append(Message.tool_result(tc.id, output))
+                except TimeoutError:
+                    logger.warning(
+                        "Agent %r: tool %r timed out after %.1fs (args %s)",
+                        self.name,
+                        tc.name,
+                        self._tool_timeout,
+                        tc.arguments,
+                    )
+                    messages.append(
+                        Message.tool_result(
+                            tc.id,
+                            f"Error: tool '{tc.name}' timed out after {self._tool_timeout:g}s",
+                            is_error=True,
+                        )
+                    )
                 except Exception as e:
-                    output = f"Error: {e}"
-                messages.append(Message.tool_result(tc.id, output))
+                    messages.append(Message.tool_result(tc.id, f"Error: {e}", is_error=True))
+
+            if pending_ids:
+                self._write_conversation_log("run_once", messages, "waiting_approval")
+                raise AwaitingApprovalSignal(pending_ids)
 
         # Enforce the budget before the wrap-up generation too -- otherwise an
         # agent that exhausts its tool rounds near the limit would still spend one
@@ -948,6 +1102,16 @@ class Agent:
         )
         self._total_tokens += final_result.input_tokens + final_result.output_tokens
         self._total_cost += final_result.cost_usd or 0.0
+        self._check_budget_warning()
+        budget_msg = self._check_budget()
+        if budget_msg:
+            output = self._apply_output_guardrail(final_result.message.content)
+            if output != final_result.message.content:
+                log_messages = [*messages, Message.assistant(output)]
+            else:
+                log_messages = [*messages, final_result.message]
+            self._write_conversation_log("run_once", log_messages, "budget_exceeded")
+            return budget_msg
         messages.append(final_result.message)
         output = self._apply_output_guardrail(final_result.message.content)
         if output != final_result.message.content:
@@ -993,8 +1157,14 @@ class Agent:
             An instance of output_type validated from the LLM response.
 
         Raises:
-            RuntimeError: if an INPUT guardrail blocks the request.
+            RuntimeError: if an INPUT/OUTPUT guardrail blocks the request, or
+                if the agent budget is exceeded.
         """
+        self._total_cost = 0.0
+        self._total_tokens = 0
+        self._cost_warned = False
+        self._tokens_warned = False
+
         # INPUT guardrails (no tools here, so the approval gate doesn't apply).
         block_reason, message = self._apply_input_guardrail(message)
         if block_reason is not None:
@@ -1017,7 +1187,20 @@ class Agent:
             temperature=self._temperature,
             max_tokens=self._gen_max_tokens,
         )
-        return result.parsed
+        gen = result.result
+        self._total_tokens += gen.input_tokens + gen.output_tokens
+        self._total_cost += gen.cost_usd or 0.0
+        self._check_budget_warning()
+        budget_msg = self._check_budget()
+        if budget_msg:
+            raise RuntimeError(budget_msg)
+
+        _output, parsed, guard_err = self._sanitize_structured_output(
+            gen.message.content, result.parsed, output_type
+        )
+        if guard_err is not None:
+            raise RuntimeError(guard_err)
+        return parsed
 
     def run_once_structured_sync(
         self,

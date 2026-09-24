@@ -22,9 +22,30 @@ MAX_REDIRECTS = 5
 MAX_RESPONSE_BYTES = 5_000_000
 DEFAULT_USER_AGENT = "HiveAgent/1.0"
 
+# Carrier-grade NAT / shared address space (RFC 6598). Not covered by
+# ``ipaddress.IPv4Address.is_private`` on current CPython.
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _ipv4_for_blocklist(
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | None:
+    """Return an IPv4 address to check against IPv4-only blocklists.
+
+    Unwraps IPv4-mapped IPv6 (``::ffff:x.x.x.x``) so CGNAT and similar ranges
+    cannot be reached via the mapped form.
+    """
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip
+    mapped = ip.ipv4_mapped
+    return mapped
+
 
 def is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """Return True if the IP must not be fetched (private, loopback, etc.)."""
+    ipv4 = _ipv4_for_blocklist(ip)
+    if ipv4 is not None and ipv4 in _CGNAT_NETWORK:
+        return True
     return (
         ip.is_private
         or ip.is_loopback
@@ -39,11 +60,12 @@ def validate_url(url: str) -> tuple[str | None, str | None]:
     """SSRF guard. Returns ``(error, validated_ip)``.
 
     Rejects non-http(s) schemes and any host that resolves to a non-public
-    address (loopback, private, link-local incl. the cloud metadata IP
-    169.254.169.254, reserved, multicast, or unspecified). On success the
-    caller must connect to the returned ``validated_ip`` -- not re-resolve the
-    hostname -- otherwise a DNS-rebinding host (TTL 0) could return a public IP
-    here and an internal IP to the real connection (TOCTOU).
+    address (loopback, private, CGNAT/shared ``100.64.0.0/10``, link-local
+    incl. the cloud metadata IP 169.254.169.254, reserved, multicast, or
+    unspecified). On success the caller must connect to the returned
+    ``validated_ip`` -- not re-resolve the hostname -- otherwise a
+    DNS-rebinding host (TTL 0) could return a public IP here and an internal
+    IP to the real connection (TOCTOU).
     """
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
@@ -138,6 +160,11 @@ class SafeFetchResult:
     text: str = ""
     content_type: str = ""
     error: str | None = None
+
+    @property
+    def blocked(self) -> bool:
+        """True when SSRF / redirect / scheme validation rejected the URL."""
+        return bool(self.error and self.error.startswith("Blocked:"))
 
 
 def fetch_url_safe_sync(

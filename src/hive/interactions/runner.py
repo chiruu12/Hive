@@ -22,19 +22,21 @@ logger = logging.getLogger(__name__)
 
 
 def create_pattern(name: str) -> InteractionPattern:
-    registry = InteractionPatternRegistry.default()
-    try:
-        return registry.get(name)
-    except KeyError:
-        return registry.get("round_table")
+    """Resolve an interaction pattern by name.
+
+    Raises ``KeyError`` for unknown names (fail closed -- no silent fallback
+    to ``round_table``).
+    """
+    return InteractionPatternRegistry.default().get(name)
 
 
 def create_memory(name: str) -> MemoryStrategy:
-    registry = MemoryStrategyRegistry.default()
-    try:
-        return registry.get(name)
-    except KeyError:
-        return registry.get("selective")
+    """Resolve a memory strategy by name.
+
+    Raises ``KeyError`` for unknown names (fail closed -- no silent fallback
+    to ``selective``).
+    """
+    return MemoryStrategyRegistry.default().get(name)
 
 
 class ScenarioRunner:

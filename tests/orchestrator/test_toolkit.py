@@ -84,6 +84,31 @@ class TestOrchestratorToolkit:
 
     @pytest.mark.asyncio
     @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
+    async def test_run_code_task_timeout_returns_timeout_status(self, mock_exec, toolkit, tmp_path):
+        """Toolkit surfaces session timeout as structured status, not a hang."""
+        proc = AsyncMock()
+        proc.communicate = AsyncMock(side_effect=TimeoutError)
+        proc.returncode = None
+        proc.terminate = MagicMock()
+        proc.kill = MagicMock()
+        proc.wait = AsyncMock()
+        mock_exec.return_value = proc
+
+        workspace = tmp_path / "project"
+        workspace.mkdir()
+        result = await toolkit.run_code_task(
+            task="slow build",
+            workspace=str(workspace),
+        )
+
+        data = json.loads(result)
+        assert data["status"] == "timeout"
+        assert data["exit_code"] == -1
+        assert "timed out" in data["output"]
+        proc.terminate.assert_called()
+
+    @pytest.mark.asyncio
+    @patch("hive.orchestrator.session.asyncio.create_subprocess_exec")
     async def test_review_task_output(self, mock_exec, toolkit, tmp_path):
         proc = AsyncMock()
         proc.communicate = AsyncMock(return_value=(b"full output here", b""))
